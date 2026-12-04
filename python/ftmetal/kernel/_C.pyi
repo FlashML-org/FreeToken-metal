@@ -247,6 +247,7 @@ class PleRowStore:
         row_bytes: list[int],
         cache_rows: int,
         io_threads: int,
+        page_cached_parts: list[int],
     ) -> None: ...
     def gather(
         self,

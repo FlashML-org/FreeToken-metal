@@ -102,9 +102,21 @@ def write_table(directory: Path, shard_rows: tuple[int, ...], num_files: int) ->
     return Table(files, parts, starts, rows)
 
 
-def open_store(table: Table, *, cache_rows: int = 1024, io_threads: int = 4) -> _C.PleRowStore:
+def open_store(
+    table: Table,
+    *,
+    cache_rows: int = 1024,
+    io_threads: int = 4,
+    page_cached_parts: tuple[int, ...] = (),
+) -> _C.PleRowStore:
     return _C.PleRowStore(
-        table.files, table.parts, table.shard_starts, list(ROW_BYTES), cache_rows, io_threads
+        table.files,
+        table.parts,
+        table.shard_starts,
+        list(ROW_BYTES),
+        cache_rows,
+        io_threads,
+        list(page_cached_parts),
     )
 
 
@@ -122,6 +134,7 @@ class GatherCase:
     cache_rows: int = 1024
     io_threads: int = 4
     passes: int = 2
+    page_cached_parts: tuple[int, ...] = ()
 
 
 SHARD_BOUNDARY_IDS = (0, 130, 131, 137, 138, 400, 401, 405, 406, 854)
@@ -135,13 +148,21 @@ GATHER_CASES = [
     GatherCase("random-many-threads-tiny-cache", RANDOM_IDS, cache_rows=4, io_threads=32),
     GatherCase("random-many-threads", RANDOM_IDS, cache_rows=256, io_threads=16),
     GatherCase("no-ids", (), passes=1),
+    # The model's split: scales and biases through the page cache, a tiny cache so rows reread.
+    GatherCase("page-cached-scales-biases", RANDOM_IDS, cache_rows=4, page_cached_parts=(1, 2)),
+    GatherCase("page-cached-every-part", SHARD_BOUNDARY_IDS, page_cached_parts=(0, 1, 2)),
 ]
 
 
 @pytest.mark.parametrize("case", GATHER_CASES, ids=lambda case: case.name)
 def test_gather_matches_the_table(tmp_path: Path, case: GatherCase) -> None:
     table = write_table(tmp_path / "table", SHARD_ROWS, num_files=3)
-    store = open_store(table, cache_rows=case.cache_rows, io_threads=case.io_threads)
+    store = open_store(
+        table,
+        cache_rows=case.cache_rows,
+        io_threads=case.io_threads,
+        page_cached_parts=case.page_cached_parts,
+    )
     assert store.num_rows == sum(SHARD_ROWS) and store.row_bytes == list(ROW_BYTES)
     ids = np.array(case.ids, dtype=np.int64)
     for _ in range(case.passes):

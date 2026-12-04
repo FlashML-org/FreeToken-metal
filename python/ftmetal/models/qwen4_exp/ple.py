@@ -69,6 +69,10 @@ ROW_CACHE_ROWS = 1 << 21
 # Threads reading cold rows beside a gather's caller: the internal SSD serves random reads
 # about 20x faster at 32 in flight than at one (M4 Pro, 2026-10).
 IO_THREADS = 32
+# The scales and biases parts, read through the page cache: 2 + 2 bytes per group of a row,
+# 4096 of the real table's rows to a page, so the page cache comes to hold them (1.2 GiB for
+# the 35B 4-bit table) and a missed row reads only its weight part from the SSD.
+PAGE_CACHED_PARTS = [1, 2]
 # A decode step's post left unanswered this long fails (the offload lookup's timeout).
 STALL_TIMEOUT_S = 10.0
 
@@ -187,7 +191,13 @@ class NGramTable:
         # The row store's cache: each row's parts and its row id.
         self.cache_bytes = ROW_CACHE_ROWS * (sum(row_bytes) + 8)
         self.store = _C.PleRowStore(
-            files, parts, shard_starts.tolist(), row_bytes, ROW_CACHE_ROWS, IO_THREADS
+            files,
+            parts,
+            shard_starts.tolist(),
+            row_bytes,
+            ROW_CACHE_ROWS,
+            IO_THREADS,
+            PAGE_CACHED_PARTS,
         )
         # The packed words and the groups per row give the scheme of row_width-wide rows.
         self.bits = row_bytes[0] * 8 // row_width

@@ -43,7 +43,8 @@ PleRowStore::PleRowStore(
     std::vector<int64_t> shard_starts,
     std::vector<int64_t> row_bytes,
     int64_t cache_rows,
-    int io_threads)
+    int io_threads,
+    const std::vector<int64_t>& page_cached_parts)
     : files_(files),
       shard_starts_(std::move(shard_starts)),
       row_bytes_(std::move(row_bytes)),
@@ -99,6 +100,26 @@ PleRowStore::PleRowStore(
             "PleRowStore: uncached reads of " + file + ": " + error_text(errno));
       }
     }
+    for (int64_t part : page_cached_parts) {
+      if (part < 0 || part > 2) {
+        throw std::invalid_argument("PleRowStore: page_cached_parts names parts 0 to 2");
+      }
+      page_cached_[part] = true;
+    }
+    if (!page_cached_parts.empty()) {
+      for (const std::string& file : files_) {
+        int descriptor = open(file.c_str(), O_RDONLY | O_CLOEXEC);
+        if (descriptor < 0) {
+          throw std::runtime_error("PleRowStore: opening " + file + ": " + error_text(errno));
+        }
+        cached_descriptors_.push_back(descriptor);
+        // Rows are read at random: a page comes in with its own rows only.
+        if (fcntl(descriptor, F_RDAHEAD, 0) != 0) {
+          throw std::runtime_error(
+              "PleRowStore: reads of " + file + " without read-ahead: " + error_text(errno));
+        }
+      }
+    }
     // A file cut short under its header fails here, not at the first read of a step.
     for (int64_t i = 0; i < 3 * num_shards; ++i) {
       const auto& [file_index, offset, stride] = parts_[i];
@@ -145,6 +166,9 @@ void PleRowStore::shut_down() {
   for (int descriptor : file_descriptors_) {
     close(descriptor);
   }
+  for (int descriptor : cached_descriptors_) {
+    close(descriptor);
+  }
 }
 
 int64_t PleRowStore::cache_slot(int64_t row) const {
@@ -175,6 +199,25 @@ void PleRowStore::read_row(int64_t row, uint8_t* const destinations[3]) const {
   for (int p = 0; p < 3; ++p) {
     const auto& [file_index, offset, stride] = parts_[3 * shard + p];
     int64_t begin = offset + local_row * stride;
+    if (page_cached_[p]) {
+      for (int64_t done = 0; done < row_bytes_[p];) {
+        ssize_t count = pread(
+            cached_descriptors_[file_index],
+            destinations[p] + done,
+            row_bytes_[p] - done,
+            begin + done);
+        if (count < 0 && errno == EINTR) {
+          continue;
+        }
+        if (count <= 0) {
+          throw PleReadError(
+              "PleRowStore: reading " + files_[file_index] + " at " + std::to_string(begin + done) +
+              ": " + (count < 0 ? error_text(errno) : "unexpected end of file"));
+        }
+        done += count;
+      }
+      continue;
+    }
     int64_t aligned_begin = begin / READ_ALIGNMENT * READ_ALIGNMENT;
     int64_t aligned_end =
         (begin + row_bytes_[p] + READ_ALIGNMENT - 1) / READ_ALIGNMENT * READ_ALIGNMENT;
