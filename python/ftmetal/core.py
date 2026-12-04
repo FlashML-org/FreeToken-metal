@@ -111,6 +111,9 @@ class Req:
     reuse_len: int | None = None
     # SWA: tokens below this have had their window slots freed (slid out of the window).
     swa_evicted_seqlen: int = 0
+    # A prefill chunk that is not the prompt's last: the prompt's tokens after it, at most one
+    # pass of them, for a model that reads ahead for the next chunk. None otherwise.
+    upcoming_ids: np.ndarray | None = None
     aborted: bool = False
     # The prompt's images in prompt order, and the tokenizer's precomputed int32
     # [3, prompt_len] mrope positions and decode delta.
