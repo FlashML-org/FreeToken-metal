@@ -3,14 +3,18 @@ and SGLang share, then quantized onto the vocabulary the checkpoint's chat templ
 which is probed from the template itself (a parser-family table cannot tell Qwen3, which
 ignores effort, from Qwen3.8, which grades it).
 
-Port of FreeToken tokenizer/effort.py, verbatim apart from formatting. It sits next to
-tokenizer.py, whose TokenizeManager renders the probes through its chat template.
+Port of FreeToken tokenizer/effort.py, verbatim apart from formatting. Divergence: the
+disabling efforts (DISABLE_EFFORTS, is_disable_effort) live here, for TokenizeManager's
+sanitize_effort. It sits next to tokenizer.py, whose TokenizeManager renders the probes
+through its chat template.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Callable
+
+from pydantic import JsonValue
 
 #: Values must match vLLM's and SGLang's inkling table so the ecosystems agree
 #: on what "medium" means relative to "xhigh".
@@ -68,6 +72,12 @@ def effective_efforts(profile: EffortProfile) -> frozenset[str]:
 THINKING_OFF_KWARGS = {"enable_thinking": False, "thinking_mode": "disabled"}
 THINKING_ON_KWARGS = {"enable_thinking": True, "thinking_mode": "enabled"}
 THINKING_ADAPTIVE_KWARGS = {"thinking_mode": "adaptive"}
+#: Effort names that ask for no thinking at all rather than for a gear.
+DISABLE_EFFORTS = ("none", "off")
+
+
+def is_disable_effort(value: JsonValue) -> bool:
+    return isinstance(value, str) and value.strip().lower() in DISABLE_EFFORTS
 
 
 @dataclass(frozen=True)

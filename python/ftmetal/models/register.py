@@ -1,8 +1,8 @@
 """Architecture name -> model package.
 
 Port of FreeToken models/register.py, reduced to the served families, the hooks a package
-exposes (parse_config, weight_rules and, for a family served from Hugging Face layout
-checkpoints too, mlx_layout) and the multimodal processor and encoder towers. Divergences: an
+exposes (parse_config, weight_rules and, for a family served from another checkpoint layout
+too, mlx_layout) and the multimodal processor and encoder towers. Divergences: an
 EncoderSpec names the checkpoint prefixes of its tower's weights and the measured activation
 sizes its memory reserve is computed from; read_checkpoint brings every checkpoint into the
 MLX layout and quantization the weight rules and methods read.
@@ -62,9 +62,10 @@ QWEN_VISION = EncoderSpec(
     mlp_rows=4096,
     mlp_widths=2,
 )
-# Qwen3.8-Flash-Next's tower: Qwen3.6's geometry (its merger 2560 wide, not 2048), so its
-# measured widths; the family loads MLX conversions only.
-QWEN4_EXP_VISION = replace(QWEN_VISION, weight_prefixes=("vision_tower.",))
+# Qwen3.8-Flash-Next's and Qwen4 MoE's tower: Qwen3.6's geometry (Flash-Next's merger 2560
+# wide, not 2048), so its measured widths; the family loads MLX conversions only, the flat
+# layout's under model.vision_tower.
+QWEN4_EXP_VISION = replace(QWEN_VISION, weight_prefixes=("vision_tower.", "model.vision_tower."))
 # Gemma4's tower (its projection loads from embed_vision.), measured on the 26B-A4B in bf16.
 GEMMA4_VISION = EncoderSpec(
     "vision",
@@ -86,15 +87,36 @@ class ModelSpec:
     weight_rules: str = "weight_rules"
     # A function rewriting a lazily mapped checkpoint into the MLX layout the weight rules
     # read, with where each expert of the tensors it stacks, splits or renames lies in the
-    # checkpoint; None: the family loads MLX layout checkpoints only.
+    # checkpoint; None: the family loads the MLX layout only.
     mlx_layout: str | None = None
     # "module:Class" turning the checkpoint's images into items; None: the family takes no
     # multimodal input.
     mm_processor: str | None = None
     # Whether the family serves its routed experts from an offload cache.
     has_offload: bool = False
+    # Whether a family with an mlx_layout also serves ModelOpt and compressed-tensors exports
+    # (rewritten by rewrite_export from the MLX layout its mlx_layout gives).
+    serves_exports: bool = True
     encoders: tuple[EncoderSpec, ...] = ()
 
+
+# Qwen3.8-Flash-Next (qwen4_exp) and Qwen4 MoE (qwen4_moe): one architecture under two names.
+QWEN4_EXP_VL = ModelSpec(
+    "ftmetal.models.qwen4_exp",
+    "Qwen4ExpForCausalLM",
+    mlx_layout="mlx_layout",
+    mm_processor="ftmetal.mm.processors.qwen_vl:QwenVLMMProcessor",
+    encoders=(QWEN4_EXP_VISION,),
+    has_offload=True,
+    serves_exports=False,
+)
+QWEN4_EXP_TEXT = ModelSpec(
+    "ftmetal.models.qwen4_exp",
+    "Qwen4ExpForCausalLM",
+    mlx_layout="mlx_layout",
+    has_offload=True,
+    serves_exports=False,
+)
 
 MODEL_REGISTRY: dict[str, ModelSpec] = {
     "Qwen3_5MoeForConditionalGeneration": ModelSpec(
@@ -125,16 +147,10 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         mlx_layout="mlx_layout",
         has_offload=True,
     ),
-    "Qwen4ExpForConditionalGeneration": ModelSpec(
-        "ftmetal.models.qwen4_exp",
-        "Qwen4ExpForCausalLM",
-        mm_processor="ftmetal.mm.processors.qwen_vl:QwenVLMMProcessor",
-        encoders=(QWEN4_EXP_VISION,),
-        has_offload=True,
-    ),
-    "Qwen4ExpForCausalLM": ModelSpec(
-        "ftmetal.models.qwen4_exp", "Qwen4ExpForCausalLM", has_offload=True
-    ),
+    "Qwen4ExpForConditionalGeneration": QWEN4_EXP_VL,
+    "Qwen4ExpForCausalLM": QWEN4_EXP_TEXT,
+    "Qwen4MoeForConditionalGeneration": QWEN4_EXP_VL,
+    "Qwen4MoeForCausalLM": QWEN4_EXP_TEXT,
     "FlintForCausalLM": ModelSpec(
         "ftmetal.models.flint", "FlintForCausalLM", mlx_layout="mlx_layout", has_offload=True
     ),
@@ -192,7 +208,7 @@ def read_checkpoint(architecture: str, model_path: str) -> Checkpoint:
         quant = QuantConfig.from_checkpoint(quantization, list(state))
         quant = replace(quant, output_scaled_modules=scaled)
         return Checkpoint(state=state, quant=quant, expert_bytes=expert_bytes)
-    elif spec.mlx_layout is None:
+    elif spec.mlx_layout is None or not spec.serves_exports:
         method = config_str(export_config, "quant_method", "")
         raise ValueError(f"{architecture} serves MLX checkpoints only, not a {method!r} export")
     else:

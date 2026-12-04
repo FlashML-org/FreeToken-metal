@@ -217,6 +217,17 @@ def test_chat_template_raises_and_renders_plain_json(tiny_model_dir: Path) -> No
     assert '"description": "a <b> & c"' in prompt
 
 
+def test_generation_blocks_render_what_they_enclose(tiny_model_dir: Path) -> None:
+    """A template marks the assistant's tokens for training masks; rendering ignores the mark."""
+    template = (
+        "{%- for message in messages %}{{- message.content }}"
+        "{%- generation %}{{- '|' }}{%- endgeneration %}{%- endfor %}"
+    )
+    (tiny_model_dir / "chat_template.jinja").write_text(template)
+    manager = TokenizeManager(str(tiny_model_dir))
+    assert manager.render_prompt(tokenize_msg([{"role": "user", "content": "hi"}])) == "hi|"
+
+
 # (tokenizer.json post-processor, raw prompt, input ids): None keeps the ChatML tokenizer;
 # a post-processor comes with a <bos> special token (id 260) and a Gemma tokenizer config.
 RAW_PROMPT_CASES: list[tuple[str | None, str, list[int]]] = [

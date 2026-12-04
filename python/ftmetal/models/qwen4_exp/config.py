@@ -1,19 +1,21 @@
-"""Qwen3.8-Flash-Next (qwen4_exp) config parsing from a checkpoint's config.json.
+"""Qwen3.8-Flash-Next (qwen4_exp) and Qwen4 MoE (qwen4_moe) config parsing from a
+checkpoint's config.json.
 
 Port of FreeToken models/qwen4_exp/config.py. Divergences: reads the MLX checkpoint's
-text_config and scheme map; the full-attention layers are a QSA group (their indexer's
-geometry on the group, not on every full group); each PLE layer's n-gram context and
-short-conv window are slot states of the GDN group; the 3-axis rope only when the vision
-tower is built; no MTP head.
+text_config and scheme map, a flat layout's section by its bare module names; the n-gram hash
+seed, for a checkpoint that stores no hash constants; the full-attention layers are a QSA group
+(their indexer's geometry on the group, not on every full group); each PLE layer's n-gram
+context and short-conv window are slot states of the GDN group; the 3-axis rope only when the
+vision tower is built; no MTP head.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import mlx.core as mx
 
-from ftmetal.layers.quantization.config import QuantConfig
+from ftmetal.layers.quantization.config import QuantConfig, QuantScheme
 from ftmetal.models.config import (
     LinearGatedDeltaGroupConfig,
     ModelConfig,
@@ -41,6 +43,8 @@ PREFILL_ACTIVATION_BYTES_PER_TOKEN = 320 << 10
 # The offload cache reads each layer's absent experts once per chunk: 4096-token chunks
 # prefill 1.9x as fast as 2048 at 2k-32k with decode within noise (M4 Pro, 2026-10-27).
 MAX_EXTEND_TOKENS = 4096
+# The n-gram hash seed of a checkpoint whose config names none (every release so far).
+DEFAULT_NGRAM_SEED = 1234
 
 
 def ple_context_state(layer_id: int) -> str:
@@ -66,6 +70,8 @@ class Qwen4ExpConfig(ModelConfig):
     heads_per_ngram: int
     # The n-gram hash restarts after this token.
     ngram_eos_token_id: int
+    # Seeds the n-gram hash's multipliers of a checkpoint that does not store them.
+    ngram_seed: int
 
     @property
     def hc_hidden_size(self) -> int:
@@ -75,6 +81,24 @@ class Qwen4ExpConfig(ModelConfig):
     def ple_conv_state_len(self) -> int:
         """Inputs the dilated PLE conv reads before a token: (kernel - 1) * ngram_size."""
         return (self.ple_conv_kernel_size - 1) * self.ngram_size
+
+
+def mlx_layout_quant(quant: QuantConfig) -> QuantConfig:
+    """quant with a flat layout section's bare module names as the MLX layout names them, each
+    layer hyper-connection's inject rows under their down projection's scheme."""
+    overrides: dict[str, QuantScheme] = {}
+    for module, scheme in quant.overrides.items():
+        if module.startswith(("language_model.", "vision_tower.")):
+            overrides[module] = scheme
+        elif module.startswith("model.vision_tower."):
+            overrides[module.removeprefix("model.")] = scheme
+        else:
+            name = "language_model." + module
+            overrides[name] = scheme
+            if name.endswith(".input_mix_weight_down"):
+                inject = name.removesuffix("input_mix_weight_down") + "block_inject_weight"
+                overrides[inject] = scheme
+    return replace(quant, overrides=overrides)
 
 
 def parse_config(config: dict[str, object], quant: QuantConfig | None = None) -> ModelConfig:
@@ -193,7 +217,7 @@ def parse_config(config: dict[str, object], quant: QuantConfig | None = None) ->
         model_type=config_str(config, "model_type", "qwen4_exp"),
         architectures=tuple(architectures),
         attention_groups=groups,
-        quant=quant,
+        quant=None if quant is None else mlx_layout_quant(quant),
         moe_enabled=num_experts > 0,
         shared_expert_intermediate_size=config_int(text, "shared_expert_intermediate_size"),
         use_qk_norm=True,
@@ -213,7 +237,15 @@ def parse_config(config: dict[str, object], quant: QuantConfig | None = None) ->
         ngram_size=ngram_size,
         heads_per_ngram=config_int(text, "heads_per_ngram"),
         ngram_eos_token_id=eos_token_id,
+        ngram_seed=config_int(text, "seed", DEFAULT_NGRAM_SEED),
     )
 
 
-__all__ = ["Qwen4ExpConfig", "parse_config", "ple_context_state", "ple_conv_state"]
+__all__ = [
+    "DEFAULT_NGRAM_SEED",
+    "Qwen4ExpConfig",
+    "mlx_layout_quant",
+    "parse_config",
+    "ple_context_state",
+    "ple_conv_state",
+]

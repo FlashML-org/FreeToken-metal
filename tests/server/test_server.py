@@ -934,11 +934,17 @@ GEMMA4_CONFIG: dict[str, JsonValue] = {
     "model_type": "gemma4",
     "text_config": {"model_type": "gemma4_text"},
 }
+QWEN4_MOE_CONFIG: dict[str, JsonValue] = {
+    "architectures": ["Qwen4MoeForConditionalGeneration"],
+    "model_type": "qwen4_moe",
+    "text_config": {"model_type": "qwen4_moe_text"},
+}
 FLINT_CONFIG: dict[str, JsonValue] = {"architectures": ["FlintForCausalLM"], "model_type": "flint"}
 
 # (config.json, flags, tool-call parser, reasoning parser)
 PARSER_SELECTION_CASES: list[tuple[dict[str, JsonValue] | None, list[str], str, str | None]] = [
     (QWEN3_6_CONFIG, [], "qwen3_coder", "qwen3"),
+    (QWEN4_MOE_CONFIG, [], "qwen3_coder", "qwen3"),
     (GEMMA4_CONFIG, [], "gemma4", "gemma4"),
     (None, [], "llama3", None),
     (QWEN3_6_CONFIG, ["--reasoning-parser", "off"], "qwen3_coder", None),

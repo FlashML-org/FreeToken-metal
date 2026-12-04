@@ -214,6 +214,34 @@ def test_quantized_greedy_decode_matches_reference(tmp_path: Path, attention_bac
     assert greedy(scheduler, prompt) == expected
 
 
+# (the scale an n-gram table stores, its dtype): 1 as a conversion of the bf16 release stores
+# it, and a table stored divided by its scale.
+TABLE_SCALE_CASES = [
+    (1.0, mx.bfloat16),
+    (0.375, mx.bfloat16),
+    (0.375, mx.float16),
+    (2.5, mx.float32),
+]
+
+
+@pytest.mark.parametrize(("scale", "scale_dtype"), TABLE_SCALE_CASES)
+def test_table_scale_multiplies_the_rows(
+    tmp_path: Path, scale: float, scale_dtype: mx.Dtype
+) -> None:
+    """Prefill and decode rows are multiplied by the scalar the table stores."""
+    weights = random_weights(seed=14)
+    for key in [key for key in weights if key.endswith(".layer_multipliers")]:
+        scale_key = key.replace(".layer_multipliers", ".ngram_embedding.weight_scale")
+        weights[scale_key] = mx.array([scale], dtype=scale_dtype)
+    save_checkpoint(weights, tmp_path)
+    prompt = make_prompt(14, 40)
+    _, expected = reference_greedy(weights, prompt, STEPS)
+    unscaled = {key: value for key, value in weights.items() if "weight_scale" not in key}
+    assert (reference_greedy(unscaled, prompt, STEPS)[1] == expected) == (scale == 1.0)
+    scheduler = make_scheduler(tmp_path, 4, "metal")
+    assert greedy(scheduler, prompt) == expected
+
+
 def test_decode_graphs_stop_at_one_lookup_post(tmp_path: Path) -> None:
     """A decode batch past what one PLE post takes looks its rows up on the host, which a
     CommandGraph cannot replay: the bucket ladder stops there."""

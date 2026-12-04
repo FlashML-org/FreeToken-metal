@@ -14,7 +14,11 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import JsonValue
 
-from ftmetal.effort import KNOWN_REASONING_EFFORTS, EffortProfile, quantize_effort
+from ftmetal.effort import (
+    KNOWN_REASONING_EFFORTS,
+    EffortProfile,
+    quantize_effort,
+)
 from ftmetal.server.api_server import create_app
 from ftmetal.server.model_meta import derive_think_gears
 from ftmetal.tokenizer import TokenizeManager
@@ -37,6 +41,26 @@ STRENGTH_LADDER_HEAD = """\
 {%- if reasoning_strength is defined %}
 {{- '<|im_start|>system\\nReasoning strength: ' + reasoning_strength + '<|im_end|>\\n' }}
 {%- endif %}
+"""
+
+# Qwen4's: its own off gear beside the enable_thinking switch, and a switch and an effort that
+# contradict each other are rejected.
+SWITCH_AND_GEARS_HEAD = """\
+{%- set effort = reasoning_effort if reasoning_effort is defined else none %}
+{%- if effort is not none and effort not in ['xhigh', 'high', 'low', 'off'] %}
+{{- raise_exception('reasoning_effort must be xhigh, high, low or off') }}
+{%- endif %}
+{%- if enable_thinking is defined and enable_thinking is false %}
+{%- if effort is not none and effort != 'off' %}
+{{- raise_exception('enable_thinking=false with an effort') }}
+{%- endif %}
+{%- set effort = 'off' %}
+{%- elif effort == 'off' and enable_thinking is defined %}
+{{- raise_exception('enable_thinking=true with reasoning_effort=off') }}
+{%- elif effort == 'off' %}
+{%- set enable_thinking = false %}
+{%- endif %}
+{{- '<|im_start|>system\\nReasoning effort is set to ' + (effort or 'high') + '.<|im_end|>\\n' }}
 """
 
 IGNORES = EffortProfile(supported=ALL_EFFORTS, default=None, consumes_effort=False)
@@ -242,6 +266,75 @@ def test_requested_effort_reaches_the_chat_template(
         assert client.post(route, json=body).status_code == 200
     prompt = scripted.instances[0].prompt_text(0)
     assert prompt.startswith(start) and prompt.endswith(end), prompt
+
+
+THINKING_OFF = {"enable_thinking": False, "thinking_mode": "disabled"}
+# (head of the chat template, chat_template_kwargs, the kwargs the template is rendered with):
+# on a template with a thinking switch, the switch turned off wins over an effort, and a
+# disabling effort the template has no gear for turns the switch off unless the request set it.
+SWITCH_CASES: list[tuple[str | None, dict[str, JsonValue], dict[str, JsonValue]]] = [
+    (SWITCH_AND_GEARS_HEAD, {"reasoning_effort": "off"}, THINKING_OFF),
+    (SWITCH_AND_GEARS_HEAD, {"reasoning_effort": "none"}, THINKING_OFF),
+    (
+        SWITCH_AND_GEARS_HEAD,
+        {"reasoning_effort": "OFF", "preserve_thinking": False},
+        {**THINKING_OFF, "preserve_thinking": False},
+    ),
+    (
+        SWITCH_AND_GEARS_HEAD,
+        {"enable_thinking": False, "reasoning_effort": "low"},
+        {"enable_thinking": False},
+    ),
+    (
+        SWITCH_AND_GEARS_HEAD,
+        {"enable_thinking": True, "reasoning_effort": "none"},
+        {"enable_thinking": True},
+    ),
+    (
+        SWITCH_AND_GEARS_HEAD,
+        {"enable_thinking": True, "reasoning_effort": "minimal"},
+        {"enable_thinking": True, "reasoning_effort": "low"},
+    ),
+    (SWITCH_AND_GEARS_HEAD, {"reasoning_effort": "medium"}, {}),
+    (SWITCH_AND_GEARS_HEAD, {"reasoning_effort": "max"}, {"reasoning_effort": "xhigh"}),
+    # A null switch is an unset one.
+    (
+        SWITCH_AND_GEARS_HEAD,
+        {"enable_thinking": None, "reasoning_effort": "off"},
+        THINKING_OFF,
+    ),
+    (
+        SWITCH_AND_GEARS_HEAD,
+        {"enable_thinking": None, "reasoning_effort": "low"},
+        {"enable_thinking": None, "reasoning_effort": "low"},
+    ),
+    # A template with the switch alone.
+    (None, {"reasoning_effort": "none"}, THINKING_OFF),
+    (None, {"reasoning_effort": "low"}, {}),
+    # No switch: the effort is all there is, so it stays.
+    (
+        GRADES_EFFORT_HEAD + "{%- set enable_thinking = true %}",
+        {"enable_thinking": False, "reasoning_effort": "low"},
+        {"enable_thinking": False, "reasoning_effort": "low"},
+    ),
+]
+
+
+@pytest.mark.parametrize(("head", "kwargs", "rendered"), SWITCH_CASES)
+def test_thinking_switch_and_effort_never_contradict(
+    tiny_model_dir: Path,
+    head: str | None,
+    kwargs: dict[str, JsonValue],
+    rendered: dict[str, JsonValue],
+) -> None:
+    use_template_head(tiny_model_dir, head)
+    manager = TokenizeManager(str(tiny_model_dir))
+    assert manager.sanitize_effort(kwargs) == rendered
+    # The template takes what it is handed, and on a template with a switch the kwargs tell
+    # whether the prompt leaves the think block open, which the reasoning parser starts from.
+    prompt = manager.render_template([{"role": "user", "content": "hi"}], None, rendered)
+    if manager.thinking_profile().toggleable:
+        assert prompt.endswith("<think>\n") == (rendered.get("enable_thinking") is not False)
 
 
 # (head of the chat template, supported_reasoning_efforts, default_reasoning_effort)

@@ -1,5 +1,5 @@
-"""Qwen3.8-Flash-Next (qwen4_exp): a hybrid GDN + QSA MoE decoder over hyper-connected
-residual streams, with a PLE n-gram branch.
+"""Qwen3.8-Flash-Next (qwen4_exp) and Qwen4 MoE (qwen4_moe): a hybrid GDN + QSA MoE decoder
+over hyper-connected residual streams, with a PLE n-gram branch.
 
 Port of FreeToken models/qwen4_exp/model.py, with the encode of its
 Qwen4ExpForConditionalGeneration. Divergences: the batch flows through forward explicitly;

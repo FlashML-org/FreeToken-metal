@@ -454,9 +454,11 @@ def _make_reasoning_parser(spec: GenSpec, state: Any) -> ReasoningParser | None:
     parser_name = getattr(state.config, "reasoning_parser", None)
     if parser_name == "qwen3":
         # The qwen3 chat template opens an implicit <think> (thinking on) unless
-        # enable_thinking is explicitly false, so the model emits only the closing
-        # </think>. Mirror that default here, else the chain-of-thought leaks into content.
-        force_reasoning = (spec.chat_template_kwargs or {}).get("enable_thinking") is not False
+        # enable_thinking is false, so the model emits only the closing </think>. Mirror the
+        # kwargs the prompt is rendered with (an effort can turn the toggle off), else the
+        # chain-of-thought leaks into content.
+        rendered = state.frontend_tokenizer().sanitize_effort(spec.chat_template_kwargs or {})
+        force_reasoning = rendered.get("enable_thinking") is not False
     elif parser_name == "glm":
         # GLM's template honors enable_thinking (default on) even with tools; the
         # generic fallback would force thinking and mislabel disabled output as reasoning.
