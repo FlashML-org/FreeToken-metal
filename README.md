@@ -28,6 +28,13 @@ Runs on Apple Silicon Macs with macOS 15 or later.
 
 ## Getting Started
 
+### Desktop app
+
+Download FreeToken for Mac at [flashml.ai](https://www.flashml.ai/). It sets the engine up for you
+and gives you a GUI for running models, chatting, and tuning the engine.
+
+### CLI
+
 Install FreeToken-metal with [uv](https://docs.astral.sh/uv/) (recommended) or pip:
 
 ```bash
