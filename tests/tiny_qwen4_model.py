@@ -8,13 +8,15 @@ plus the query's incomplete block; every key while its complete blocks fit), sof
 experts with a gated shared expert, all over hyper-connected residual streams. With
 ReferenceVision, an image prompt's: the tower's rows in the input embeddings, and the 3-axis
 rope at the query positions and at each block's first token.
-save_checkpoint writes the weights in the MLX layout, the PLE table as affine 4-bit shards.
+save_checkpoint writes the weights in the MLX layout, the PLE table as affine 4-bit shards;
+flat_layout gives the flat layout's tensors of them (a Qwen4 MoE conversion's).
 """
 
 from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,6 +26,8 @@ import numpy as np
 from mlx_lm.models.gated_delta import gated_delta_ops
 
 from ftmetal.models.loader import config_dict, config_float, config_int, config_str_list
+from ftmetal.models.qwen4_exp.config import DEFAULT_NGRAM_SEED
+from ftmetal.models.qwen4_exp.ple import layer_multipliers
 
 EOS_TOKEN_ID = 7
 # Small primes per n-gram head: the hash's per-head table sizes.
@@ -249,15 +253,63 @@ def quantize_weights(
     return stored, dequantized, quantization
 
 
+# The norms the flat layout stores as 1 + w.
+FLAT_FOLDED_NORMS = (
+    ".q_layernorm.weight",
+    ".k_layernorm.weight",
+    ".q_norm.weight",
+    ".k_norm.weight",
+    ".hc_norm.weight",
+    ".norm_key.weight",
+    ".norm_query.weight",
+    ".norm_conv.weight",
+)
+TABLE_SHARD = re.compile(r"^(.*ngram_embedding\.)shards\.(\d+)\.(weight|scales|biases)$")
+
+
+def derive_multipliers(weights: dict[str, mx.array], config: dict[str, object]) -> None:
+    """Replaces each PLE layer's stored multipliers with the ones a checkpoint without hash
+    constants hashes with."""
+    for index, layer_id in enumerate(sorted(ple_layer_ids(config))):
+        key = f"language_model.model.layers.{layer_id}.ple.ple_embedding.layer_multipliers"
+        vocab, ngram_size = config_int(config, "vocab_size"), config_int(config, "ngram_size")
+        weights[key] = mx.array(layer_multipliers(vocab, ngram_size, index, DEFAULT_NGRAM_SEED))
+
+
+def flat_layout(stored: dict[str, mx.array]) -> dict[str, mx.array]:
+    """An MLX layout checkpoint's tensors as the flat layout stores them: bare model.* names,
+    the (1 + w) norms folded, each inject projection's rows under its down projection's, one
+    n-gram table per head and no hash constants."""
+    out: dict[str, mx.array] = {}
+    shards: dict[tuple[str, str], dict[int, mx.array]] = {}
+    for key, tensor in stored.items():
+        flat = key.removeprefix("language_model.")
+        shard = TABLE_SHARD.match(flat)
+        if shard is not None:
+            shards.setdefault((shard[1], shard[3]), {})[int(shard[2])] = tensor
+        elif ".ple_embedding." not in flat:
+            out[flat] = 1.0 + tensor if flat.endswith(FLAT_FOLDED_NORMS) else tensor
+    for (prefix, part), by_shard in shards.items():
+        table = mx.concatenate([by_shard[shard] for shard in range(len(by_shard))])
+        starts = np.concatenate([[0], np.cumsum(HEAD_SIZES)])
+        for head, rows in enumerate(HEAD_SIZES):
+            out[f"{prefix}{head}.{part}"] = table[int(starts[head]) : int(starts[head]) + rows]
+    for key in [key for key in out if ".block_inject_weight." in key]:
+        down = key.replace(".block_inject_weight.", ".input_mix_weight_down.")
+        out[down] = mx.concatenate([out[down], out.pop(key)])
+    return out
+
+
 def save_checkpoint(
     weights: dict[str, mx.array],
     path: Path,
     config: dict[str, object] | None = None,
     quantization: dict[str, object] | None = None,
+    architecture: str = "Qwen4ExpForConditionalGeneration",
 ) -> None:
     mx.save_safetensors(str(path / "model.safetensors"), weights)
     full_config: dict[str, object] = {
-        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "architectures": [architecture],
         "model_type": "qwen4_exp",
         "text_config": TINY_QWEN4_CONFIG if config is None else config,
         "eos_token_id": [127, EOS_TOKEN_ID],

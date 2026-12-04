@@ -1,5 +1,7 @@
 """Image prompts through the paged engine on a tiny Qwen3.8-Flash-Next, against the plain
-reference forward (tiny_qwen4_model.reference_logits with ReferenceVision).
+reference forward (tiny_qwen4_model.reference_logits with ReferenceVision); and on a tiny
+Qwen4 MoE, the same architecture, whose flat layout stores the tower under
+model.vision_tower. with a flat channels-first patch kernel.
 
 The checkpoint stores the tower as the MLX conversion does (vision_tower., a channels-last
 patch conv) and the reference runs the same tower channels first, every parameter random, so
@@ -38,6 +40,8 @@ from tiny_qwen4_model import (
     EOS_TOKEN_ID,
     TINY_QWEN4_CONFIG,
     ReferenceVision,
+    derive_multipliers,
+    flat_layout,
     random_weights,
     reference_greedy,
     reference_logits,
@@ -64,21 +68,33 @@ VL_CONFIG: dict[str, object] = {
 }
 
 
-def build_checkpoint(seed: int, path: Path) -> tuple[dict[str, mx.array], Qwen3VLVisionModel]:
+def build_checkpoint(
+    seed: int, path: Path, is_flat: bool = False
+) -> tuple[dict[str, mx.array], Qwen3VLVisionModel]:
     """A tiny random model saved under path with its tower under vision_tower., the patch
-    conv channels last; returns the text weights and the tower, channels first."""
+    conv channels last, or in the flat layout (the tower under model.vision_tower., its patch
+    kernel flat, channels first); returns the text weights and the tower, channels first."""
     weights = random_weights(seed, VL_CONFIG)
-    save_checkpoint(weights, path, VL_CONFIG)
+    if is_flat:
+        derive_multipliers(weights, VL_CONFIG)
+        architecture = "Qwen4MoeForConditionalGeneration"
+        save_checkpoint(flat_layout(weights), path, VL_CONFIG, architecture=architecture)
+    else:
+        save_checkpoint(weights, path, VL_CONFIG)
     tower = build_tower(seed)
     # The tower's zero-initialized parameters (its merger's output among them) made random.
     tower.update(tree_map(lambda value: 0.1 * mx.random.normal(value.shape), tower.parameters()))
+    prefix = "model.vision_tower." if is_flat else "vision_tower."
     tensors = {
-        f"vision_tower.{key}": value
+        f"{prefix}{key}": value
         for key, value in tree_flatten(tower.parameters())
         if isinstance(value, mx.array)
     }
-    patch = "vision_tower.patch_embed.proj.weight"
-    tensors[patch] = tensors[patch].transpose(0, 2, 3, 4, 1)
+    patch = f"{prefix}patch_embed.proj.weight"
+    if is_flat:
+        tensors[patch] = tensors[patch].reshape(tensors[patch].shape[0], -1)
+    else:
+        tensors[patch] = tensors[patch].transpose(0, 2, 3, 4, 1)
     mx.save_safetensors(str(path / "visual.safetensors"), tensors)
     config = read_model_config(str(path))
     config["vision_config"] = TINY_VISION_CONFIG
@@ -248,6 +264,15 @@ def test_image_prompt_matches_reference_at_every_step(
     scheduler = make_scheduler(
         tmp_path, page_size, attention_backend, max_extend_tokens, command_graph
     )
+    check_every_step(weights, tower, prompt, scheduler, monkeypatch)
+
+
+def test_flat_layout_image_prompt_matches_reference_at_every_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    weights, tower = build_checkpoint(seed=6, path=tmp_path, is_flat=True)
+    prompt = make_prompt(tmp_path, 6, (7, 9, 5))
+    scheduler = make_scheduler(tmp_path, 4, "metal", 256, True)
     check_every_step(weights, tower, prompt, scheduler, monkeypatch)
 
 

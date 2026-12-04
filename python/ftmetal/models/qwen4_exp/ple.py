@@ -1,5 +1,5 @@
-"""Qwen3.8-Flash-Next's PLE branch: a hashed n-gram embedding gating the residual streams,
-then a causal dilated short conv.
+"""The PLE branch of Qwen3.8-Flash-Next and Qwen4 MoE: a hashed n-gram embedding gating the
+residual streams, then a causal dilated short conv.
 
 Port of FreeToken models/qwen4_exp/ple.py (NGramEmbedding, PLELayer) and ple_disk.py
 (DiskRowTable). Divergences: the table is the MLX checkpoint's affine shards, never loaded:
@@ -41,9 +41,10 @@ from ftmetal.mm import restore_placeholder
 from ftmetal.models.loader import weight_files
 from ftmetal.models.qwen4_exp.config import Qwen4ExpConfig, ple_context_state, ple_conv_state
 from ftmetal.models.qwen4_exp.norm import CenteredRMSNorm
-from ftmetal.models.qwen4_exp.weight import ple_table_prefix
+from ftmetal.models.qwen4_exp.weight import ple_table_prefixes
 
-SHARD_KEY = re.compile(r"ngram_embedding\.shards\.(\d+)\.(weight|scales|biases)$")
+# A shard of the table: shards.N in the MLX layout, N (one table per n-gram head) in the flat one.
+SHARD_KEY = re.compile(r"ngram_embedding\.(?:shards\.)?(\d+)\.(weight|scales|biases)$")
 TABLE_PARTS = ("weight", "scales", "biases")
 # Safetensors dtype of a row part -> the MLX dtype its bytes are viewed as.
 PART_DTYPES: dict[str, mx.Dtype] = {
@@ -53,6 +54,12 @@ PART_DTYPES: dict[str, mx.Dtype] = {
     "F32": mx.float32,
 }
 HASH_TENSORS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
+# The n-gram hash's multiplier stream (splitmix64) and its per-layer seed stride.
+MASK64 = (1 << 64) - 1
+SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
+SPLITMIX_MIX_1 = 0xBF58476D1CE4E5B9
+SPLITMIX_MIX_2 = 0x94D049BB133111EB
+PLE_SEED_STRIDE = 10007
 # The row store's cache, in rows (a power of 2): ~200 MiB of the real table's 100-byte rows.
 ROW_CACHE_ROWS = 1 << 21
 # Threads reading cold rows beside a gather's caller: the internal SSD serves random reads
@@ -72,12 +79,29 @@ class StepLookup:
     staging: PleRowParts
 
 
+def layer_multipliers(vocab_size: int, ngram_size: int, ple_index: int, seed: int) -> np.ndarray:
+    """The n-gram hash's odd multipliers of the ple_index-th PLE layer, int64 [ngram_size]: what
+    a checkpoint stores as layer_multipliers, for one that leaves the hash constants out."""
+    half_bound = max(1, ((1 << 63) - 1) // vocab_size // 2)
+    base_seed = seed + PLE_SEED_STRIDE * ple_index
+    multipliers = []
+    for position in range(1, ngram_size + 1):
+        value = (base_seed + SPLITMIX_GAMMA * position + SPLITMIX_GAMMA) & MASK64
+        value = ((value ^ (value >> 30)) * SPLITMIX_MIX_1) & MASK64
+        value = ((value ^ (value >> 27)) * SPLITMIX_MIX_2) & MASK64
+        multipliers.append(2 * ((value ^ (value >> 31)) % half_bound) + 1)
+    return np.array(multipliers, dtype=np.int64)
+
+
 class NGramTable:
     """One PLE layer's n-gram hash constants and its affine row table in the checkpoint files:
-    shards of rows, each row a packed weight, scales and biases part."""
+    shards of rows, each row a packed weight, scales and biases part. A checkpoint without the
+    hash constants stores one shard per n-gram head, and hashes with multipliers."""
 
-    def __init__(self, model_path: str, layer_id: int, row_width: int) -> None:
-        prefix = ple_table_prefix(layer_id)
+    def __init__(
+        self, model_path: str, layer_id: int, row_width: int, multipliers: np.ndarray
+    ) -> None:
+        prefixes = ple_table_prefixes(layer_id)
         files = weight_files(model_path)
         hashes: dict[str, np.ndarray] = {}
         # (shard, part) -> (file index, byte offset of the shard's row 0, row stride).
@@ -90,9 +114,9 @@ class NGramTable:
                 header_len = struct.unpack("<Q", handle.read(8))[0]
                 header = json.loads(handle.read(header_len))
             for name, entry in header.items():
-                if not name.startswith(prefix):
+                if not name.startswith(prefixes):
                     continue
-                key = name[len(prefix) :]
+                key = name.partition(".ple_embedding.")[2]
                 start, end = entry["data_offsets"]
                 offset = 8 + header_len + start
                 if key in HASH_TENSORS:
@@ -115,16 +139,21 @@ class NGramTable:
                 self.part_dtypes[part] = PART_DTYPES[entry["dtype"]]
         num_shards = len(shard_rows)
         if num_shards == 0 or len(locations) != num_shards * len(TABLE_PARTS):
-            raise ValueError(f"{model_path}: no affine PLE table under {prefix}")
-        self.multipliers = hashes["layer_multipliers"]
-        self.head_sizes = hashes["ngram_heads_vocab_sizes"]
-        self.head_offsets = hashes["ngram_heads_offsets"]
+            raise ValueError(f"{model_path}: no affine PLE table under {prefixes[0]}")
         parts = np.array(
             [locations[(shard, part)] for shard in range(num_shards) for part in range(3)],
             dtype=np.int64,
         ).reshape(num_shards, 3, 3)
         counts = [shard_rows[shard] for shard in range(num_shards)]
         shard_starts = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+        if hashes:
+            self.multipliers = hashes["layer_multipliers"]
+            self.head_sizes = hashes["ngram_heads_vocab_sizes"]
+            self.head_offsets = hashes["ngram_heads_offsets"]
+        else:
+            self.multipliers = multipliers
+            self.head_sizes = np.array(counts, dtype=np.int64)
+            self.head_offsets = shard_starts[:-1]
         self.row_bytes = row_bytes
         # The row store's cache: each row's parts and its row id.
         self.cache_bytes = ROW_CACHE_ROWS * (sum(row_bytes) + 8)
@@ -189,6 +218,12 @@ class Qwen4ExpPLE(BaseOP):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.eos_token_id = config.ngram_eos_token_id
+        self.multipliers = layer_multipliers(
+            config.vocab_size,
+            config.ngram_size,
+            config.ple_layer_ids.index(layer_id),
+            config.ngram_seed,
+        )
         # Content pad ids reach the hash only when the tower is built.
         self.image_token_id = None if config.vision_config is None else config.image_token_id
         self.heads_per_ngram = config.heads_per_ngram
@@ -215,7 +250,7 @@ class Qwen4ExpPLE(BaseOP):
 
     def open_table(self, model_path: str) -> int:
         """Open the table and start its lookup service; returns its row cache bytes."""
-        self.table = NGramTable(model_path, self.layer_id, self.row_width)
+        self.table = NGramTable(model_path, self.layer_id, self.row_width, self.multipliers)
         self._lookup = self.table.start_lookup(self.eos_token_id)
         return self.table.cache_bytes
 

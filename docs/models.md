@@ -11,6 +11,7 @@ ftm serve --model ~/models/Qwen3.6-35B-A3B-4bit
 
 | Model | Checkpoints (download size) | Image input |
 | --- | --- | --- |
+| Qwen4-35B-A3B | mlx-community: [INT4](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit) (32 GB) | yes |
 | Qwen3.6-35B-A3B | mlx-community: [INT4](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-4bit) (20 GB), [INT6](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-6bit) (29 GB), [INT8](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-8bit) (38 GB), [BF16](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-bf16) (70 GB) | yes |
 | Qwen3.5-122B-A10B | mlx-community: [INT4](https://huggingface.co/mlx-community/Qwen3.5-122B-A10B-4bit) (70 GB), [INT6](https://huggingface.co/mlx-community/Qwen3.5-122B-A10B-6bit) (100 GB), [INT8](https://huggingface.co/mlx-community/Qwen3.5-122B-A10B-8bit) (131 GB), [BF16](https://huggingface.co/mlx-community/Qwen3.5-122B-A10B-bf16) (245 GB) | yes |
 | Qwen3.5-397B-A17B | mlx-community: [INT4](https://huggingface.co/mlx-community/Qwen3.5-397B-A17B-4bit) (224 GB), [INT6](https://huggingface.co/mlx-community/Qwen3.5-397B-A17B-6bit) (323 GB), [INT8](https://huggingface.co/mlx-community/Qwen3.5-397B-A17B-8bit) (422 GB) | yes |
@@ -31,7 +32,7 @@ checkpoint's `config.json`:
 | --- | --- | --- |
 | Qwen3.6 / Qwen3.5 MoE (Ornith-1.5 too) | `Qwen3_5MoeForConditionalGeneration`, `Qwen3_5MoeForCausalLM` | MLX, Hugging Face, exports |
 | Gemma 4 (26B-A4B MoE, 31B dense) | `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` | MLX, Hugging Face, exports |
-| Qwen3.8-Flash-Next | `Qwen4ExpForConditionalGeneration`, `Qwen4ExpForCausalLM` | MLX |
+| Qwen4 MoE, Qwen3.8-Flash-Next | `Qwen4MoeForConditionalGeneration`, `Qwen4MoeForCausalLM`, `Qwen4ExpForConditionalGeneration`, `Qwen4ExpForCausalLM` | MLX |
 | Flint | `FlintForCausalLM` | MLX |
 
 - MLX: `mlx_lm.convert` and the like, in bf16, affine quantization including mixed per-layer
