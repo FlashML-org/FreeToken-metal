@@ -214,6 +214,31 @@ def test_quantized_greedy_decode_matches_reference(tmp_path: Path, attention_bac
     assert greedy(scheduler, prompt) == expected
 
 
+def save_scaled_checkpoint(path: Path, scale: mx.array) -> dict[str, mx.array]:
+    """Saves a tiny checkpoint whose n-gram tables store scale; returns its weights."""
+    weights = random_weights(seed=14)
+    for key in [key for key in weights if key.endswith(".layer_multipliers")]:
+        weights[key.replace(".layer_multipliers", ".ngram_embedding.weight_scale")] = scale
+    save_checkpoint(weights, path)
+    return weights
+
+
+@pytest.mark.parametrize("scale_dtype", [mx.bfloat16, mx.float16, mx.float32], ids=str)
+def test_table_scale_of_one_is_accepted(tmp_path: Path, scale_dtype: mx.Dtype) -> None:
+    """A conversion may store the scalar its n-gram rows are multiplied by, as 1."""
+    weights = save_scaled_checkpoint(tmp_path, mx.array([1.0], dtype=scale_dtype))
+    prompt = make_prompt(14, 40)
+    _, expected = reference_greedy(weights, prompt, STEPS)
+    scheduler = make_scheduler(tmp_path, 4, "metal")
+    assert greedy(scheduler, prompt) == expected
+
+
+def test_table_scale_other_than_one_is_refused(tmp_path: Path) -> None:
+    save_scaled_checkpoint(tmp_path, mx.array([0.375], dtype=mx.bfloat16))
+    with pytest.raises(ValueError, match="a table scale of 0.375 is not served"):
+        make_scheduler(tmp_path, 4, "metal")
+
+
 def test_decode_graphs_stop_at_one_lookup_post(tmp_path: Path) -> None:
     """A decode batch past what one PLE post takes looks its rows up on the host, which a
     CommandGraph cannot replay: the bucket ladder stops there."""

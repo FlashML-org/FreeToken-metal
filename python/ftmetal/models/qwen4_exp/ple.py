@@ -54,6 +54,9 @@ PART_DTYPES: dict[str, mx.Dtype] = {
     "F32": mx.float32,
 }
 HASH_TENSORS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
+# One scalar the rows are to be multiplied by, which a conversion of the bf16 release stores as
+# 1; a table stored divided by another value is not served.
+TABLE_SCALE = "ngram_embedding.weight_scale"
 # The n-gram hash's multiplier stream (splitmix64) and its per-layer seed stride.
 MASK64 = (1 << 64) - 1
 SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
@@ -93,6 +96,20 @@ def layer_multipliers(vocab_size: int, ngram_size: int, ple_index: int, seed: in
     return np.array(multipliers, dtype=np.int64)
 
 
+def read_scalar(file: str, offset: int, dtype: str) -> float:
+    """The one-element float tensor of safetensors dtype at offset of file."""
+    if dtype == "BF16":
+        # bf16 is the high half of the float32 with the same value.
+        bits = np.fromfile(file, dtype=np.uint16, count=1, offset=offset).astype(np.uint32)
+        return float((bits << 16).view(np.float32)[0])
+    elif dtype == "F16":
+        return float(np.fromfile(file, dtype=np.float16, count=1, offset=offset)[0])
+    elif dtype == "F32":
+        return float(np.fromfile(file, dtype=np.float32, count=1, offset=offset)[0])
+    else:
+        raise ValueError(f"{file}: a scale of dtype {dtype} is not served")
+
+
 class NGramTable:
     """One PLE layer's n-gram hash constants and its affine row table in the checkpoint files:
     shards of rows, each row a packed weight, scales and biases part. A checkpoint without the
@@ -127,6 +144,11 @@ class NGramTable:
                         )
                     count = (end - start) // 8
                     hashes[key] = np.fromfile(file, dtype=np.int64, count=count, offset=offset)
+                    continue
+                if key == TABLE_SCALE:
+                    scale = read_scalar(file, offset, entry["dtype"])
+                    if scale != 1.0:
+                        raise ValueError(f"{name}: a table scale of {scale} is not served, only 1")
                     continue
                 match = SHARD_KEY.search(key)
                 if match is None:
