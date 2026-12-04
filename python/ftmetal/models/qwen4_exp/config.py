@@ -90,6 +90,8 @@ def mlx_layout_quant(quant: QuantConfig) -> QuantConfig:
     for module, scheme in quant.overrides.items():
         if module.startswith(("language_model.", "vision_tower.")):
             overrides[module] = scheme
+        elif module.startswith("model.vision_tower."):
+            overrides[module.removeprefix("model.")] = scheme
         else:
             name = "language_model." + module
             overrides[name] = scheme

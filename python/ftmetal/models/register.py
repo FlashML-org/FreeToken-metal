@@ -1,8 +1,8 @@
 """Architecture name -> model package.
 
 Port of FreeToken models/register.py, reduced to the served families, the hooks a package
-exposes (parse_config, weight_rules and, for a family served from Hugging Face layout
-checkpoints too, mlx_layout) and the multimodal processor and encoder towers. Divergences: an
+exposes (parse_config, weight_rules and, for a family served from another checkpoint layout
+too, mlx_layout) and the multimodal processor and encoder towers. Divergences: an
 EncoderSpec names the checkpoint prefixes of its tower's weights and the measured activation
 sizes its memory reserve is computed from; read_checkpoint brings every checkpoint into the
 MLX layout and quantization the weight rules and methods read.
@@ -87,7 +87,7 @@ class ModelSpec:
     weight_rules: str = "weight_rules"
     # A function rewriting a lazily mapped checkpoint into the MLX layout the weight rules
     # read, with where each expert of the tensors it stacks, splits or renames lies in the
-    # checkpoint; None: the family loads MLX layout checkpoints only.
+    # checkpoint; None: the family loads the MLX layout only.
     mlx_layout: str | None = None
     # "module:Class" turning the checkpoint's images into items; None: the family takes no
     # multimodal input.

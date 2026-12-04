@@ -21,6 +21,7 @@ from ftmetal.engine.config import EngineConfig
 from ftmetal.layers.quantization.config import AffineScheme, QuantConfig
 from ftmetal.models.qwen4_exp.config import mlx_layout_quant
 from ftmetal.models.qwen4_exp.model import Qwen4ExpForCausalLM
+from ftmetal.models.qwen4_exp.ple import layer_multipliers
 from ftmetal.scheduler.scheduler import Scheduler
 from tiny_qwen4_model import (
     EOS_TOKEN_ID,
@@ -36,9 +37,13 @@ from tiny_qwen4_model import (
 
 STEPS = 12
 ARCHITECTURE = "Qwen4MoeForConditionalGeneration"
+# Expert slots of the offload cache: fewer than the tiny model's experts, so it reads some.
+OFFLOAD_CACHE_SIZE = 24
 
 
-def make_scheduler(path: Path, attention_backend: str, page_size: int = 4) -> Scheduler:
+def make_scheduler(
+    path: Path, attention_backend: str, page_size: int = 4, is_offload: bool = False
+) -> Scheduler:
     config = EngineConfig(
         model_path=str(path),
         dtype=mx.float32,
@@ -47,6 +52,8 @@ def make_scheduler(path: Path, attention_backend: str, page_size: int = 4) -> Sc
         attention_backend=attention_backend,
         num_page_override=1024,
         max_extend_tokens_override=256,
+        moe_strategy="offload" if is_offload else "fused",
+        moe_cache_size=OFFLOAD_CACHE_SIZE if is_offload else 0,
     )
     scheduler = Scheduler(config, eos_token_ids={127})
     assert isinstance(scheduler.engine.model, Qwen4ExpForCausalLM)
@@ -147,6 +154,39 @@ def test_flat_layout_next_turn_resumes_from_the_prefix_cache(tmp_path: Path) -> 
     scheduler.cache_manager.check_integrity()
 
 
+def test_flat_layout_offload_matches_reference(tmp_path: Path) -> None:
+    """The offload cache finds each expert of the renamed banks in the flat checkpoint's
+    files."""
+    weights, config = build_checkpoint(tmp_path, 21, is_flat=True, is_quantized=True)
+    prompt = make_prompt(21, 40)
+    _, expected = reference_greedy(weights, prompt, STEPS, config)
+    scheduler = make_scheduler(tmp_path, "metal", is_offload=True)
+    params = SamplingParams(temperature=0.0, max_tokens=STEPS, ignore_eos=True)
+    assert scheduler.generate(np.array(prompt, dtype=np.int32), params) == expected
+    cache = scheduler.engine.moe_offload_cache
+    assert cache is not None and sum(cache.stats().misses) > 0
+    cache.check_healthy()
+
+
+def test_derived_multipliers_are_the_released_ones() -> None:
+    """The constants Qwen3.8-Flash-Next-4bit stores for its PLE layer (vocabulary 248320)."""
+    released = [23703573157769, 20109073645365, 8052911324071]
+    assert layer_multipliers(248320, 3, 0, 1234).tolist() == released
+
+
+def test_mlx_layout_table_without_hash_constants_is_refused(tmp_path: Path) -> None:
+    """Only a table stored per head tells its head sizes; shards of the whole table do not."""
+    config = TINY_QWEN4_CONFIG
+    weights = {
+        key: value
+        for key, value in random_weights(seed=5, config=config).items()
+        if not key.endswith(("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"))
+    }
+    save_checkpoint(weights, tmp_path, config, architecture=ARCHITECTURE)
+    with pytest.raises(ValueError, match="has no hash constants"):
+        make_scheduler(tmp_path, "metal")
+
+
 def test_flat_quantization_section_names_the_mlx_layout_modules() -> None:
     """A flat section's bare names gain the MLX layout's prefix, and a layer hyper-connection's
     down projection hands its scheme to the inject rows split off it; an MLX layout section
@@ -154,11 +194,15 @@ def test_flat_quantization_section_names_the_mlx_layout_modules() -> None:
     six, eight = AffineScheme(bits=6, group_size=64), AffineScheme(bits=8, group_size=64)
     down = "model.layers.0.attn_hyper_connection.input_mix_weight_down"
     kept = "language_model.model.layers.1.mlp.gate"
+    tower = "model.vision_tower.merger.linear_fc1"
     quant = QuantConfig(
-        default=six, overrides={down: eight, kept: eight}, quantized_modules=frozenset()
+        default=six,
+        overrides={down: eight, kept: eight, tower: eight},
+        quantized_modules=frozenset(),
     )
     assert mlx_layout_quant(quant).overrides == {
         f"language_model.{down}": eight,
         "language_model.model.layers.0.attn_hyper_connection.block_inject_weight": eight,
         kept: eight,
+        "vision_tower.merger.linear_fc1": eight,
     }

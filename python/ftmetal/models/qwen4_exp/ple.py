@@ -44,7 +44,7 @@ from ftmetal.models.qwen4_exp.norm import CenteredRMSNorm
 from ftmetal.models.qwen4_exp.weight import ple_table_prefixes
 
 # A shard of the table: shards.N in the MLX layout, N (one table per n-gram head) in the flat one.
-SHARD_KEY = re.compile(r"ngram_embedding\.(?:shards\.)?(\d+)\.(weight|scales|biases)$")
+SHARD_KEY = re.compile(r"ngram_embedding\.(shards\.)?(\d+)\.(weight|scales|biases)$")
 TABLE_PARTS = ("weight", "scales", "biases")
 # Safetensors dtype of a row part -> the MLX dtype its bytes are viewed as.
 PART_DTYPES: dict[str, mx.Dtype] = {
@@ -107,6 +107,7 @@ class NGramTable:
         # (shard, part) -> (file index, byte offset of the shard's row 0, row stride).
         locations: dict[tuple[int, int], tuple[int, int, int]] = {}
         shard_rows: dict[int, int] = {}
+        is_per_head = False
         self.part_dtypes: list[mx.Dtype] = [mx.uint32] * len(TABLE_PARTS)
         row_bytes = [0] * len(TABLE_PARTS)
         for file_index, file in enumerate(files):
@@ -130,7 +131,8 @@ class NGramTable:
                 match = SHARD_KEY.search(key)
                 if match is None:
                     raise ValueError(f"unexpected PLE tensor {name}")
-                shard, part = int(match.group(1)), TABLE_PARTS.index(match.group(2))
+                shard, part = int(match.group(2)), TABLE_PARTS.index(match.group(3))
+                is_per_head = match.group(1) is None
                 rows = entry["shape"][0]
                 stride = (end - start) // rows
                 locations[(shard, part)] = (file_index, offset, stride)
@@ -139,7 +141,7 @@ class NGramTable:
                 self.part_dtypes[part] = PART_DTYPES[entry["dtype"]]
         num_shards = len(shard_rows)
         if num_shards == 0 or len(locations) != num_shards * len(TABLE_PARTS):
-            raise ValueError(f"{model_path}: no affine PLE table under {prefixes[0]}")
+            raise ValueError(f"{model_path}: no affine PLE table of layer {layer_id}")
         parts = np.array(
             [locations[(shard, part)] for shard in range(num_shards) for part in range(3)],
             dtype=np.int64,
@@ -150,6 +152,10 @@ class NGramTable:
             self.multipliers = hashes["layer_multipliers"]
             self.head_sizes = hashes["ngram_heads_vocab_sizes"]
             self.head_offsets = hashes["ngram_heads_offsets"]
+        elif not is_per_head:
+            raise ValueError(
+                f"{model_path}: the PLE table of layer {layer_id} has no hash constants"
+            )
         else:
             self.multipliers = multipliers
             self.head_sizes = np.array(counts, dtype=np.int64)
