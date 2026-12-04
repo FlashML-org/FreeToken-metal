@@ -68,6 +68,23 @@ def effective_efforts(profile: EffortProfile) -> frozenset[str]:
 THINKING_OFF_KWARGS = {"enable_thinking": False, "thinking_mode": "disabled"}
 THINKING_ON_KWARGS = {"enable_thinking": True, "thinking_mode": "enabled"}
 THINKING_ADAPTIVE_KWARGS = {"thinking_mode": "adaptive"}
+#: Effort names that ask for no thinking at all rather than for a gear.
+DISABLE_EFFORTS = ("none", "off")
+
+
+def is_disable_effort(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() in DISABLE_EFFORTS
+
+
+def requests_thinking_off(chat_template_kwargs: dict[str, Any] | None) -> bool:
+    """Whether a request's template kwargs turn thinking off on a template with a thinking
+    toggle: an explicit ``enable_thinking`` decides, else a disabling effort does."""
+    kwargs = chat_template_kwargs or {}
+    toggle = kwargs.get("enable_thinking")
+    if toggle is not None:
+        return toggle is False
+    else:
+        return is_disable_effort(kwargs.get("reasoning_effort"))
 
 
 @dataclass(frozen=True)

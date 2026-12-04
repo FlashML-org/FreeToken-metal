@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Tuple
 
 from ftmetal.effort import (
+    DISABLE_EFFORTS,
     EFFORT_SCALE,
     THINKING_ADAPTIVE_KWARGS,
     THINKING_OFF_KWARGS,
@@ -87,7 +88,6 @@ def derive_think_gears(
 
 
 _THINKING_KWARG_KEYS = ("enable_thinking", "thinking", "thinking_mode", "reasoning_effort")
-_DISABLE_EFFORTS = ("none", "off")
 
 
 def effort_toggle_kwargs(
@@ -107,13 +107,13 @@ def effort_toggle_kwargs(
         return ctk
     if isinstance(effort, str):
         effort = effort.strip().lower()
-    disabled = effort in _DISABLE_EFFORTS
+    disabled = effort in DISABLE_EFFORTS
     if thinking_type == "disabled":
         disabled = True
     elif thinking_type == "enabled":
         disabled = False
     mapped = thinking_toggle_kwargs(not disabled)
-    if effort and not disabled and effort not in _DISABLE_EFFORTS:
+    if effort and not disabled and effort not in DISABLE_EFFORTS:
         mapped.setdefault("reasoning_effort", effort)
     mapped.update(ctk)
     return mapped

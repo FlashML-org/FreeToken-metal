@@ -32,16 +32,20 @@ from pathlib import Path
 from typing import Literal, NoReturn
 
 import numpy as np
-from jinja2 import TemplateError
-from jinja2.ext import loopcontrols
+from jinja2 import TemplateError, nodes
+from jinja2.ext import Extension, loopcontrols
+from jinja2.parser import Parser
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import JsonValue
 from tokenizers import Tokenizer
 
 from ftmetal.core import SamplingParams
 from ftmetal.effort import (
+    THINKING_OFF_KWARGS,
     EffortProfile,
     ThinkingProfile,
+    effective_efforts,
+    is_disable_effort,
     probe_effort_profile,
     probe_thinking_profile,
     quantize_effort,
@@ -143,6 +147,17 @@ def resolve_thinking_mode(
         return "chat"
 
 
+class GenerationBlocks(Extension):
+    """transformers' {% generation %} ... {% endgeneration %}, which marks the assistant's
+    tokens for training masks: rendered as what it encloses, as apply_chat_template renders it."""
+
+    tags = {"generation"}
+
+    def parse(self, parser: Parser) -> list[nodes.Node]:
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
+
 def raise_exception(message: str) -> NoReturn:
     raise TemplateError(message)
 
@@ -168,7 +183,7 @@ class TokenizeManager:
         self.mm_processor = mm_processor
         # The environment apply_chat_template renders with.
         environment = ImmutableSandboxedEnvironment(
-            trim_blocks=True, lstrip_blocks=True, extensions=[loopcontrols]
+            trim_blocks=True, lstrip_blocks=True, extensions=[loopcontrols, GenerationBlocks]
         )
         environment.filters["tojson"] = tojson
         environment.globals["raise_exception"] = raise_exception
@@ -277,11 +292,21 @@ class TokenizeManager:
 
     def sanitize_effort(self, chat_template_kwargs: dict[str, JsonValue]) -> dict[str, JsonValue]:
         """chat_template_kwargs with reasoning_effort quantized onto the template's vocabulary,
-        or dropped when nothing in it is close enough."""
+        or dropped when nothing in it is close enough. On a template with a thinking toggle, a
+        thinking-off toggle wins over an effort, and a disabling effort the template has no gear
+        for (none, off) turns the toggle off unless the request set it."""
         if "reasoning_effort" not in chat_template_kwargs:
             return chat_template_kwargs
         raw = chat_template_kwargs["reasoning_effort"]
-        mapped = quantize_effort(raw, self.effort_profile())
+        profile = self.effort_profile()
+        has_gear = isinstance(raw, str) and raw in effective_efforts(profile)
+        if self.thinking_profile().toggleable:
+            if chat_template_kwargs.get("enable_thinking") is False:
+                return {k: v for k, v in chat_template_kwargs.items() if k != "reasoning_effort"}
+            elif is_disable_effort(raw) and not has_gear:
+                rest = {k: v for k, v in chat_template_kwargs.items() if k != "reasoning_effort"}
+                return rest if "enable_thinking" in rest else {**THINKING_OFF_KWARGS, **rest}
+        mapped = quantize_effort(raw, profile)
         if mapped == raw:
             return chat_template_kwargs
         # raw is client-controlled and may be unhashable (a JSON list or object).
