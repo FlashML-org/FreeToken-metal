@@ -623,7 +623,8 @@ NB_MODULE(_C, m) {
              std::vector<int64_t> shard_starts,
              std::vector<int64_t> row_bytes,
              int64_t cache_rows,
-             int io_threads) {
+             int io_threads,
+             const std::vector<int64_t>& page_cached_parts) {
             if (parts.shape(1) != 3 || parts.shape(2) != 3) {
               throw std::invalid_argument("PleRowStore: parts must be int64 [num_shards, 3, 3]");
             }
@@ -633,7 +634,8 @@ NB_MODULE(_C, m) {
                 std::move(shard_starts),
                 std::move(row_bytes),
                 cache_rows,
-                io_threads);
+                io_threads,
+                page_cached_parts);
           },
           "files"_a,
           "parts"_a,
@@ -641,6 +643,7 @@ NB_MODULE(_C, m) {
           "row_bytes"_a,
           "cache_rows"_a,
           "io_threads"_a,
+          "page_cached_parts"_a,
           "The PLE table's rows, read from the checkpoint files into a row cache.")
       .def(
           "gather",

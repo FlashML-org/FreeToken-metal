@@ -2,10 +2,12 @@
 // checkpoint into a direct-mapped cache of whole rows: a row's three parts (weight, scales,
 // biases) lie in three tensors, each read by an uncached pread of the 4 KiB blocks it lies in
 // (a mapped table faults 16 KiB pages per part of a ~100-byte row and keeps them in the page
-// cache). A gather copies its cached rows on the caller's thread, then reads the rest on the
-// caller and a pool of IO threads. PleService answers ple_post's mailbox posts (see
-// embedding/ple_lookup.h) on a coordinator thread: it hashes each row's n-grams and gathers the
-// table rows into the staging buffers. A watchdog thread fails a post left unanswered.
+// cache); a part its caller names is read through the page cache instead (the scales and
+// biases: small enough to stay there, which leaves a missed row one read). A gather copies its
+// cached rows on the caller's thread, then reads the rest on the caller and a pool of IO threads.
+// PleService answers ple_post's mailbox posts (see embedding/ple_lookup.h) on a coordinator thread:
+// it hashes each row's n-grams and gathers the table rows into the staging buffers. A watchdog
+// thread fails a post left unanswered.
 #pragma once
 
 #include <array>
@@ -55,14 +57,16 @@ class PleRowStore {
   // the shard's row 0 and the row stride, [num_shards * 3 * 3] flat; shard_starts
   // [num_shards + 1]: each shard's first table row, then the table's rows; row_bytes: each
   // part's bytes per row; cache_rows: the cache's rows, a power of 2; io_threads: the
-  // threads that read beside a gather's caller (0: the caller reads alone).
+  // threads that read beside a gather's caller (0: the caller reads alone);
+  // page_cached_parts: the parts (0 to 2) read through the page cache instead.
   PleRowStore(
       const std::vector<std::string>& files,
       const std::vector<int64_t>& parts,
       std::vector<int64_t> shard_starts,
       std::vector<int64_t> row_bytes,
       int64_t cache_rows,
-      int io_threads);
+      int io_threads,
+      const std::vector<int64_t>& page_cached_parts);
   ~PleRowStore();
 
   PleRowStore(const PleRowStore&) = delete;
@@ -84,7 +88,7 @@ class PleRowStore {
   int64_t misses() const {
     return misses_.load(std::memory_order_relaxed);
   }
-  // Read-around included.
+  // Read-around included; a page-cached part's reads are not counted.
   int64_t bytes_read() const {
     return bytes_read_.load(std::memory_order_relaxed);
   }
@@ -103,6 +107,9 @@ class PleRowStore {
 
   std::vector<std::string> files_;
   std::vector<int> file_descriptors_;
+  // The files again, open for reads through the page cache; empty when no part reads so.
+  std::vector<int> cached_descriptors_;
+  bool page_cached_[3] = {false, false, false};
   // [shard * 3 + part]: (file index, offset of row 0, row stride).
   std::vector<std::array<int64_t, 3>> parts_;
   std::vector<int64_t> shard_starts_;

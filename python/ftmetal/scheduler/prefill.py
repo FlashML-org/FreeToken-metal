@@ -235,6 +235,9 @@ class PrefillAdder:
         req.mamba_last_track_seqlen = last_track_seqlen
         req.mamba_restore_src = resources.restore_src
         req.swa_evicted_seqlen = swa_evicted_seqlen
+        if is_chunked:
+            end = cached_len + chunk_size
+            req.upcoming_ids = pending.input_ids[end : end + self.pass_budget]
         return req
 
     def try_add_one(self, pending: PendingReq) -> Req | None:
