@@ -21,7 +21,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ftmetal.core import SamplingParams
-from ftmetal.effort import requests_thinking_off
 from ftmetal.inline_system import InlineSystemError
 from ftmetal.message.tokenizer import TokenizeMsg
 from ftmetal.mm.media import collect_image_refs, fetch_image_bytes, image_reject_reason
@@ -454,10 +453,12 @@ def _make_reasoning_parser(spec: GenSpec, state: Any) -> ReasoningParser | None:
     thinking mode so chat-mode content is never mislabeled as reasoning."""
     parser_name = getattr(state.config, "reasoning_parser", None)
     if parser_name == "qwen3":
-        # The qwen3 chat template opens an implicit <think> (thinking on) unless the request
-        # turns thinking off, so the model emits only the closing </think>. Mirror that
-        # default here, else the chain-of-thought leaks into content.
-        force_reasoning = not requests_thinking_off(spec.chat_template_kwargs)
+        # The qwen3 chat template opens an implicit <think> (thinking on) unless
+        # enable_thinking is false, so the model emits only the closing </think>. Mirror the
+        # kwargs the prompt is rendered with (an effort can turn the toggle off), else the
+        # chain-of-thought leaks into content.
+        rendered = state.frontend_tokenizer().sanitize_effort(spec.chat_template_kwargs or {})
+        force_reasoning = rendered.get("enable_thinking") is not False
     elif parser_name == "glm":
         # GLM's template honors enable_thinking (default on) even with tools; the
         # generic fallback would force thinking and mislabel disabled output as reasoning.

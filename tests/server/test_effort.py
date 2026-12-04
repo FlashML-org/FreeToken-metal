@@ -18,7 +18,6 @@ from ftmetal.effort import (
     KNOWN_REASONING_EFFORTS,
     EffortProfile,
     quantize_effort,
-    requests_thinking_off,
 )
 from ftmetal.server.api_server import create_app
 from ftmetal.server.model_meta import derive_think_gears
@@ -298,6 +297,17 @@ SWITCH_CASES: list[tuple[str | None, dict[str, JsonValue], dict[str, JsonValue]]
     ),
     (SWITCH_AND_GEARS_HEAD, {"reasoning_effort": "medium"}, {}),
     (SWITCH_AND_GEARS_HEAD, {"reasoning_effort": "max"}, {"reasoning_effort": "xhigh"}),
+    # A null switch is an unset one.
+    (
+        SWITCH_AND_GEARS_HEAD,
+        {"enable_thinking": None, "reasoning_effort": "off"},
+        THINKING_OFF,
+    ),
+    (
+        SWITCH_AND_GEARS_HEAD,
+        {"enable_thinking": None, "reasoning_effort": "low"},
+        {"enable_thinking": None, "reasoning_effort": "low"},
+    ),
     # A template with the switch alone.
     (None, {"reasoning_effort": "none"}, THINKING_OFF),
     (None, {"reasoning_effort": "low"}, {}),
@@ -320,25 +330,11 @@ def test_thinking_switch_and_effort_never_contradict(
     use_template_head(tiny_model_dir, head)
     manager = TokenizeManager(str(tiny_model_dir))
     assert manager.sanitize_effort(kwargs) == rendered
-    # The template takes what it is handed.
-    manager.render_template([{"role": "user", "content": "hi"}], None, rendered)
-
-
-# (chat_template_kwargs, whether generation starts outside the think block)
-THINKING_OFF_CASES: list[tuple[dict[str, JsonValue] | None, bool]] = [
-    (None, False),
-    ({"enable_thinking": False}, True),
-    ({"reasoning_effort": "off"}, True),
-    ({"reasoning_effort": " None "}, True),
-    ({"reasoning_effort": "low"}, False),
-    ({"enable_thinking": True, "reasoning_effort": "none"}, False),
-    ({"enable_thinking": False, "reasoning_effort": "high"}, True),
-]
-
-
-@pytest.mark.parametrize(("kwargs", "is_off"), THINKING_OFF_CASES)
-def test_requests_thinking_off(kwargs: dict[str, JsonValue] | None, is_off: bool) -> None:
-    assert requests_thinking_off(kwargs) is is_off
+    # The template takes what it is handed, and on a template with a switch the kwargs tell
+    # whether the prompt leaves the think block open, which the reasoning parser starts from.
+    prompt = manager.render_template([{"role": "user", "content": "hi"}], None, rendered)
+    if manager.thinking_profile().toggleable:
+        assert prompt.endswith("<think>\n") == (rendered.get("enable_thinking") is not False)
 
 
 # (head of the chat template, supported_reasoning_efforts, default_reasoning_effort)

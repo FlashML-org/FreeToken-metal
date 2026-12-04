@@ -3,14 +3,18 @@ and SGLang share, then quantized onto the vocabulary the checkpoint's chat templ
 which is probed from the template itself (a parser-family table cannot tell Qwen3, which
 ignores effort, from Qwen3.8, which grades it).
 
-Port of FreeToken tokenizer/effort.py, verbatim apart from formatting. It sits next to
-tokenizer.py, whose TokenizeManager renders the probes through its chat template.
+Port of FreeToken tokenizer/effort.py, verbatim apart from formatting. Divergence: the
+disabling efforts (DISABLE_EFFORTS, is_disable_effort) live here, for TokenizeManager's
+sanitize_effort. It sits next to tokenizer.py, whose TokenizeManager renders the probes
+through its chat template.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Callable
+
+from pydantic import JsonValue
 
 #: Values must match vLLM's and SGLang's inkling table so the ecosystems agree
 #: on what "medium" means relative to "xhigh".
@@ -72,19 +76,8 @@ THINKING_ADAPTIVE_KWARGS = {"thinking_mode": "adaptive"}
 DISABLE_EFFORTS = ("none", "off")
 
 
-def is_disable_effort(value: Any) -> bool:
+def is_disable_effort(value: JsonValue) -> bool:
     return isinstance(value, str) and value.strip().lower() in DISABLE_EFFORTS
-
-
-def requests_thinking_off(chat_template_kwargs: dict[str, Any] | None) -> bool:
-    """Whether a request's template kwargs turn thinking off on a template with a thinking
-    toggle: an explicit ``enable_thinking`` decides, else a disabling effort does."""
-    kwargs = chat_template_kwargs or {}
-    toggle = kwargs.get("enable_thinking")
-    if toggle is not None:
-        return toggle is False
-    else:
-        return is_disable_effort(kwargs.get("reasoning_effort"))
 
 
 @dataclass(frozen=True)

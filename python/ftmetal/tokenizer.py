@@ -291,38 +291,45 @@ class TokenizeManager:
         return self.render_template(EFFORT_PROBE_MESSAGES, tools, chat_template_kwargs)
 
     def sanitize_effort(self, chat_template_kwargs: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        """chat_template_kwargs with reasoning_effort quantized onto the template's vocabulary,
-        or dropped when nothing in it is close enough. On a template with a thinking toggle, a
-        thinking-off toggle wins over an effort, and a disabling effort the template has no gear
-        for (none, off) turns the toggle off unless the request set it."""
+        """chat_template_kwargs as the template is rendered with them: reasoning_effort quantized
+        onto the template's vocabulary, or dropped when nothing in it is close enough. On a
+        template with a thinking toggle, a thinking-off toggle wins over an effort, and a
+        disabling effort the template has no gear for (none, off) turns the toggle off unless
+        the request set it."""
         if "reasoning_effort" not in chat_template_kwargs:
             return chat_template_kwargs
         raw = chat_template_kwargs["reasoning_effort"]
         profile = self.effort_profile()
+        is_toggleable = self.thinking_profile().toggleable
+        toggle = chat_template_kwargs.get("enable_thinking")
+        without_effort = {
+            name: value
+            for name, value in chat_template_kwargs.items()
+            if name != "reasoning_effort"
+        }
         has_gear = isinstance(raw, str) and raw in effective_efforts(profile)
-        if self.thinking_profile().toggleable:
-            if chat_template_kwargs.get("enable_thinking") is False:
-                return {k: v for k, v in chat_template_kwargs.items() if k != "reasoning_effort"}
-            elif is_disable_effort(raw) and not has_gear:
-                rest = {k: v for k, v in chat_template_kwargs.items() if k != "reasoning_effort"}
-                return rest if "enable_thinking" in rest else {**THINKING_OFF_KWARGS, **rest}
-        mapped = quantize_effort(raw, profile)
-        if mapped == raw:
-            return chat_template_kwargs
-        # raw is client-controlled and may be unhashable (a JSON list or object).
-        key = (raw if isinstance(raw, str) else repr(raw), mapped)
-        if key not in self.logged_effort_maps:
-            self.logged_effort_maps.add(key)
-            served = mapped if mapped is not None else "the template default"
-            logger.info(
-                f"reasoning_effort {raw!r} is not supported by this checkpoint; using {served}"
-            )
-        sanitized = dict(chat_template_kwargs)
-        if mapped is None:
-            sanitized.pop("reasoning_effort")
+        if is_toggleable and toggle is False:
+            return without_effort
+        elif is_toggleable and is_disable_effort(raw) and not has_gear and toggle is None:
+            return {**THINKING_OFF_KWARGS, **without_effort, "enable_thinking": False}
+        elif is_toggleable and is_disable_effort(raw) and not has_gear:
+            return without_effort
         else:
-            sanitized["reasoning_effort"] = mapped
-        return sanitized
+            mapped = quantize_effort(raw, profile)
+            if mapped == raw:
+                return chat_template_kwargs
+            # raw is client-controlled and may be unhashable (a JSON list or object).
+            key = (raw if isinstance(raw, str) else repr(raw), mapped)
+            if key not in self.logged_effort_maps:
+                self.logged_effort_maps.add(key)
+                served = mapped if mapped is not None else "the template default"
+                logger.info(
+                    f"reasoning_effort {raw!r} is not supported by this checkpoint; using {served}"
+                )
+            if mapped is None:
+                return without_effort
+            else:
+                return {**chat_template_kwargs, "reasoning_effort": mapped}
 
     def tokenize(self, msg: TokenizeMsg) -> UserMsg:
         if isinstance(msg.text, str):
