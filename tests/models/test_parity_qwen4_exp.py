@@ -214,29 +214,32 @@ def test_quantized_greedy_decode_matches_reference(tmp_path: Path, attention_bac
     assert greedy(scheduler, prompt) == expected
 
 
-def save_scaled_checkpoint(path: Path, scale: mx.array) -> dict[str, mx.array]:
-    """Saves a tiny checkpoint whose n-gram tables store scale; returns its weights."""
+# (the scale an n-gram table stores, its dtype): 1 as a conversion of the bf16 release stores
+# it, and a table stored divided by its scale.
+TABLE_SCALE_CASES = [
+    (1.0, mx.bfloat16),
+    (0.375, mx.bfloat16),
+    (0.375, mx.float16),
+    (2.5, mx.float32),
+]
+
+
+@pytest.mark.parametrize(("scale", "scale_dtype"), TABLE_SCALE_CASES)
+def test_table_scale_multiplies_the_rows(
+    tmp_path: Path, scale: float, scale_dtype: mx.Dtype
+) -> None:
+    """Prefill and decode rows are multiplied by the scalar the table stores."""
     weights = random_weights(seed=14)
     for key in [key for key in weights if key.endswith(".layer_multipliers")]:
-        weights[key.replace(".layer_multipliers", ".ngram_embedding.weight_scale")] = scale
-    save_checkpoint(weights, path)
-    return weights
-
-
-@pytest.mark.parametrize("scale_dtype", [mx.bfloat16, mx.float16, mx.float32], ids=str)
-def test_table_scale_of_one_is_accepted(tmp_path: Path, scale_dtype: mx.Dtype) -> None:
-    """A conversion may store the scalar its n-gram rows are multiplied by, as 1."""
-    weights = save_scaled_checkpoint(tmp_path, mx.array([1.0], dtype=scale_dtype))
+        scale_key = key.replace(".layer_multipliers", ".ngram_embedding.weight_scale")
+        weights[scale_key] = mx.array([scale], dtype=scale_dtype)
+    save_checkpoint(weights, tmp_path)
     prompt = make_prompt(14, 40)
     _, expected = reference_greedy(weights, prompt, STEPS)
+    unscaled = {key: value for key, value in weights.items() if "weight_scale" not in key}
+    assert (reference_greedy(unscaled, prompt, STEPS)[1] == expected) == (scale == 1.0)
     scheduler = make_scheduler(tmp_path, 4, "metal")
     assert greedy(scheduler, prompt) == expected
-
-
-def test_table_scale_other_than_one_is_refused(tmp_path: Path) -> None:
-    save_scaled_checkpoint(tmp_path, mx.array([0.375], dtype=mx.bfloat16))
-    with pytest.raises(ValueError, match="a table scale of 0.375 is not served"):
-        make_scheduler(tmp_path, 4, "metal")
 
 
 def test_decode_graphs_stop_at_one_lookup_post(tmp_path: Path) -> None:

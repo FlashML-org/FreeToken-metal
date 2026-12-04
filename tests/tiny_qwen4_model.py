@@ -474,6 +474,8 @@ def reference_logits(
                 for shard in range(NUM_SHARDS)
             ]
         )
+        if f"{prefix}.ngram_embedding.weight_scale" in w:
+            table = table * w[f"{prefix}.ngram_embedding.weight_scale"].astype(mx.float32)
         history = np.array([EOS_TOKEN_ID] * (ngram_size - 1) + tokens, dtype=np.int64)
         # The id shift positions back, or eos when that crosses an eos or the start.
         shifted = []

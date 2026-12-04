@@ -54,8 +54,8 @@ PART_DTYPES: dict[str, mx.Dtype] = {
     "F32": mx.float32,
 }
 HASH_TENSORS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
-# One scalar the rows are to be multiplied by, which a conversion of the bf16 release stores as
-# 1; a table stored divided by another value is not served.
+# One scalar the dequantized rows are multiplied by: a table may be stored divided by it, and a
+# conversion of the bf16 release stores it as 1.
 TABLE_SCALE = "ngram_embedding.weight_scale"
 # The n-gram hash's multiplier stream (splitmix64) and its per-layer seed stride.
 MASK64 = (1 << 64) - 1
@@ -112,8 +112,9 @@ def read_scalar(file: str, offset: int, dtype: str) -> float:
 
 class NGramTable:
     """One PLE layer's n-gram hash constants and its affine row table in the checkpoint files:
-    shards of rows, each row a packed weight, scales and biases part. A checkpoint without the
-    hash constants stores one shard per n-gram head, and hashes with multipliers."""
+    shards of rows, each row a packed weight, scales and biases part, times the table's scale
+    when it stores one. A checkpoint without the hash constants stores one shard per n-gram
+    head, and hashes with multipliers."""
 
     def __init__(
         self, model_path: str, layer_id: int, row_width: int, multipliers: np.ndarray
@@ -125,6 +126,7 @@ class NGramTable:
         locations: dict[tuple[int, int], tuple[int, int, int]] = {}
         shard_rows: dict[int, int] = {}
         is_per_head = False
+        self.scale = 1.0
         self.part_dtypes: list[mx.Dtype] = [mx.uint32] * len(TABLE_PARTS)
         row_bytes = [0] * len(TABLE_PARTS)
         for file_index, file in enumerate(files):
@@ -146,9 +148,7 @@ class NGramTable:
                     hashes[key] = np.fromfile(file, dtype=np.int64, count=count, offset=offset)
                     continue
                 if key == TABLE_SCALE:
-                    scale = read_scalar(file, offset, entry["dtype"])
-                    if scale != 1.0:
-                        raise ValueError(f"{name}: a table scale of {scale} is not served, only 1")
+                    self.scale = read_scalar(file, offset, entry["dtype"])
                     continue
                 match = SHARD_KEY.search(key)
                 if match is None:
@@ -200,7 +200,10 @@ class NGramTable:
         rows = mx.dequantize(
             weight, scales, biases, group_size=self.group_size, bits=self.bits, mode="affine"
         )
-        return rows.astype(dtype)
+        if self.scale == 1.0:
+            return rows.astype(dtype)
+        else:
+            return (rows.astype(mx.float32) * self.scale).astype(dtype)
 
     def lookup(self, ids: np.ndarray, dtype: mx.Dtype) -> mx.array:
         """The rows of ids int64 [N], dequantized [N, row_width]."""
