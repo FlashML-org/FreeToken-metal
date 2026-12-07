@@ -30,6 +30,7 @@ import numpy as np
 from ftmetal.core import Batch, CacheHandle, Req, ReqStats, SamplingParams
 from ftmetal.kvcache.linear_state_pool import LIVE_SLOTS, TRACK_SLOTS
 from ftmetal.kvcache.radix_cache import align_down
+from ftmetal.kvcache.window_spans import Spans
 from ftmetal.mm.encoder_cache import EncoderCache
 from ftmetal.mm.item import MMItem
 from ftmetal.scheduler.cache import CacheManager, div_ceil
@@ -169,6 +170,7 @@ class PrefillAdder:
         next_track_idx: int,
         last_track_seqlen: int | None,
         swa_evicted_seqlen: int,
+        state_live: Spans,
     ) -> Req | None:
         """The next chunk of pending; None when no window slot is left for it this pass."""
         page_size = self.cache_manager.page_size
@@ -235,6 +237,7 @@ class PrefillAdder:
         req.mamba_last_track_seqlen = last_track_seqlen
         req.mamba_restore_src = resources.restore_src
         req.swa_evicted_seqlen = swa_evicted_seqlen
+        req.state_live = state_live
         return req
 
     def try_add_one(self, pending: PendingReq) -> Req | None:
@@ -265,6 +268,7 @@ class PrefillAdder:
                 chunked.mamba_next_track_idx,
                 chunked.mamba_last_track_seqlen,
                 swa_evicted_seqlen,
+                self.cache_manager.state_live_after_drain(chunked),
             )
         resources = self.try_allocate_one(pending)
         if resources is None:
@@ -277,6 +281,7 @@ class PrefillAdder:
             next_track_idx=0,
             last_track_seqlen=None,
             swa_evicted_seqlen=0,
+            state_live=(),
         )
         if req is None:
             # Only an image waiting for a pass of its own defers a fresh admission: undo it.

@@ -76,9 +76,9 @@ class SlotLru {
   // recently used first.
   std::vector<SlotExpert> invalidate_prefill_buffers();
 
-  // Every expert of the layer: its slot when resident, else -1 - its row in prefill buffer
-  // layer_id % 2, the absent taking rows 0, 1, ... in expert order, which the loads list as
-  // (expert, row). The LRU is not touched.
+  // Every expert of the layer: its slot when resident, else -1 - its row in the prefill buffer
+  // its call reads it into, the absent taking rows 0, 1, ... in expert order, which the loads list
+  // as (expert, row). The LRU is not touched.
   SlotAssignment prefill_slot_map(int layer_id) const;
 
   // ExpertService's deferred victim stores: a held slot is never a victim. A free slot of the

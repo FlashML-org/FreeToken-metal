@@ -220,7 +220,8 @@ class ExpertService {
   // SlotLru::reset_scores, before a new conversation's prefill.
   void reset_scores();
 
-  // Start reading the layer's non-resident experts into prefill buffer layer_id % 2; returns its
+  // Start reading the layer's non-resident experts into prefill buffer buffer_id (negative:
+  // layer_id % 2; a forward that runs a layer more than once names its call's); returns its
   // slot map (SlotLru::prefill_slot_map). With an order (every expert once) and records, the
   // absent experts among order's first reads_ahead (negative: all), in order, one load each,
   // the victim cache's copies first; the others wait for the layer's routing. Without either,
@@ -228,16 +229,17 @@ class ExpertService {
   std::vector<int32_t> prefetch_prefill_layer(
       int layer_id,
       const std::vector<int32_t>& order = {},
-      int reads_ahead = -1);
+      int reads_ahead = -1,
+      int buffer_id = -1);
 
   // The layer's routing is known, before its buffer is waited: drop its buffer's loads of the
   // experts not in routed that have not begun (one-expert loads: records and victim cache
   // copies; without records, only the copies) and queue the routed ones not queued yet;
   // returns how many it dropped.
-  int64_t route_prefill_layer(int layer_id, const std::vector<int32_t>& routed);
+  int64_t route_prefill_layer(int layer_id, const std::vector<int32_t>& routed, int buffer_id = -1);
 
   // Wait for the layer's prefill buffer reads.
-  void wait_prefill_layer(int layer_id);
+  void wait_prefill_layer(int layer_id, int buffer_id = -1);
 
   ExpertServiceStats stats();
 
@@ -292,6 +294,8 @@ class ExpertService {
   void fill(const ReadBatch& batch, int64_t segment_index, int32_t expert);
   // Where the segment's bytes of the expert land in the batch's slot or buffer row.
   uint8_t* expert_row(const ReadBatch& batch, const ExpertSegment& segment, int64_t expert) const;
+  // The prefill buffer a call names: buffer_id, or the layer's own (layer_id % 2) when negative.
+  int prefill_buffer_id(int layer_id, int buffer_id, const char* what) const;
   // The layer's row at index in the bank: a slot, or (buffer >= 0) a row of that buffer.
   uint8_t* bank_row(int layer_id, int64_t bank, int buffer, int64_t index) const;
   // Copy between the entry and the layer's row at index in every bank, into the entry when

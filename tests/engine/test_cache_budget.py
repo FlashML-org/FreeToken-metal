@@ -31,6 +31,7 @@ from ftmetal.engine.cache_budget import (
     GIB,
     IN_FLIGHT_STEPS,
     OFFLOAD_IN_FLIGHT_STEPS,
+    BankBytes,
     BudgetReport,
     activation_reserve_bytes,
     choose_moe_strategy,
@@ -59,6 +60,7 @@ from ftmetal.models.qwen3_5_moe.config import parse_config
 from ftmetal.models.qwen3_vl import vision as qwen_vision
 from ftmetal.models.register import (
     GEMMA4_VISION,
+    INKLING2_VISION,
     MODEL_REGISTRY,
     QWEN_VISION,
     EncoderSpec,
@@ -394,14 +396,24 @@ VISION_CONFIG: dict[str, object] = {"hidden_size": 1152, "intermediate_size": 43
 FEATURE_BYTES = 3072
 
 
+# Inkling 2 Mini's tower and its processor's feature row: 1200 float32 values.
+INKLING2_VISION_CONFIG: dict[str, object] = {"hidden_size": 1024, "intermediate_size": 4096}
+INKLING2_FEATURE_BYTES = 4800
+
+
 # (tower, patches, the measured peak the reserve must cover). Qwen3.6's in bf16 above the
 # weights and the float32 pixels, plus their bf16 cast it holds; Gemma4's evaluated layer by
-# layer, above the weights, with 5% to spare.
+# layer, above the weights, with 5% to spare; Inkling 2's evaluated block by block, above the
+# weights and the float32 pixels, with 5% to spare.
 ENCODER_PEAK_CASES: list[tuple[str, EncoderSpec, int, float]] = [
     ("qwen", QWEN_VISION, 16384, 482.6 * MIB + 16384 * FEATURE_BYTES),
     ("qwen", QWEN_VISION, 65536, 1802.4 * MIB + 65536 * FEATURE_BYTES),
     ("gemma4", GEMMA4_VISION, 2520, 1.05 * 319 * MIB),
     ("gemma4", GEMMA4_VISION, 10080, 1.05 * 715 * MIB),
+    ("inkling2", INKLING2_VISION, 1024, 1.05 * 38.3 * MIB + 1024 * INKLING2_FEATURE_BYTES),
+    ("inkling2", INKLING2_VISION, 4096, 1.05 * 152.3 * MIB + 4096 * INKLING2_FEATURE_BYTES),
+    ("inkling2", INKLING2_VISION, 8100, 1.05 * 261.7 * MIB + 8100 * INKLING2_FEATURE_BYTES),
+    ("inkling2", INKLING2_VISION, 16384, 1.05 * 488.4 * MIB + 16384 * INKLING2_FEATURE_BYTES),
 ]
 
 
@@ -409,7 +421,14 @@ ENCODER_PEAK_CASES: list[tuple[str, EncoderSpec, int, float]] = [
 def test_encoder_reserve_covers_the_measured_peak(
     label: str, encoder: EncoderSpec, patches: int, peak: float
 ) -> None:
-    reserve = encoder_reserve_bytes(encoder, VISION_CONFIG, mx.bfloat16, patches, FEATURE_BYTES)
+    is_inkling2 = encoder is INKLING2_VISION
+    reserve = encoder_reserve_bytes(
+        encoder,
+        INKLING2_VISION_CONFIG if is_inkling2 else VISION_CONFIG,
+        mx.bfloat16,
+        patches,
+        INKLING2_FEATURE_BYTES if is_inkling2 else FEATURE_BYTES,
+    )
     assert reserve >= peak, label
 
 
@@ -739,7 +758,7 @@ def offload_budget(
             costs=costs,
         ),
         reserve_pages=reserve_pages,
-        slot_bytes=EXPERT_SLOT_BYTES,
+        bank_bytes=lambda num_slots: num_slots * EXPERT_SLOT_BYTES,
         staging_bytes=STAGING_BYTES,
         num_layers=NUM_LAYERS,
         num_experts=NUM_EXPERTS,
@@ -773,6 +792,42 @@ def test_qwen3_6_offload_budget(case: OffloadBudgetCase) -> None:
     auto_strategy, cache_size, report = offload_budget(config)
     assert (auto_strategy, cache_size) == (case.auto_strategy, case.cache_size)
     assert report.lines() == case.lines
+
+
+def test_auto_cache_size_follows_the_banks_bytes() -> None:
+    """Pools of two row widths (a model whose last layers store wider experts): the slots are
+    what the banks' bytes leave room for, more than the widest row would count."""
+
+    def bank_bytes(num_slots: int) -> int:
+        # The first 50 slots are narrow rows, the others twice as wide.
+        return 100 * num_slots + 100 * max(num_slots - 50, 0)
+
+    def buffered_bank_bytes(num_slots: int) -> int:
+        # Two prefill buffers beside the slots, which every expert does without.
+        return 100 * num_slots + (2_000 if num_slots < 256 else 0)
+
+    def cache_size(spare: int, bank_bytes: BankBytes = bank_bytes) -> int:
+        return resolve_moe_cache_size(
+            0,
+            report=BudgetReport(budget=spare + 64, weights=0, activations=0, graphs=0, costs={}),
+            reserve_pages=0,
+            bank_bytes=bank_bytes,
+            staging_bytes=64,
+            num_layers=4,
+            num_experts=64,
+            top_k=2,
+            total_experts=256,
+            prefill_overlap=False,
+            buffer_placement="overlay",
+        )
+
+    assert cache_size(12_000) == 85 and bank_bytes(85) == 12_000
+    assert cache_size(11_999) == 84
+    # From the floor, one token's experts per layer, to every expert.
+    assert (cache_size(0), cache_size(10**9)) == (8, 256)
+    # Every expert fits where 237 to 255 slots and the buffers do not.
+    assert cache_size(25_600, buffered_bank_bytes) == 256
+    assert cache_size(25_599, buffered_bank_bytes) == 235
 
 
 # (EngineConfig fields, the refusal)
@@ -891,7 +946,7 @@ def test_auto_keeps_experts_resident_without_offload(
 ) -> None:
     """Gemma4 offloads where its experts would leave too little KV. A family with no offload cache
     keeps them resident there beside less KV, or is refused before any weight is read when they
-    leave no pages."""
+    leave no pages; asked to offload, by the strategy or a cache size flag, it is refused."""
     expert_bank = "language_model.model.layers.0.experts.switch_glu.gate_proj.weight"
     mx.save_safetensors(str(tmp_path / "model.safetensors"), {expert_bank: mx.zeros((128, 8, 8))})
     text_config = {**GEMMA4_26B_TEXT_CONFIG, "enable_moe_block": True, "num_experts": 128}
@@ -910,6 +965,10 @@ def test_auto_keeps_experts_resident_without_offload(
     assert resolve_tiny_strategy(tmp_path, "auto", flags, 8 * GIB) == "fused"
     with pytest.raises(RuntimeError, match="model does not fit the memory budget"):
         resolve_tiny_strategy(tmp_path, "auto", {"max_running_req": 4}, 4 * GIB)
+    with pytest.raises(ValueError, match="has no MoE offload"):
+        resolve_tiny_strategy(tmp_path, "offload", flags, 8 * GIB)
+    with pytest.raises(ValueError, match="has no MoE offload"):
+        resolve_tiny_strategy(tmp_path, "auto", {**flags, "moe_cache_rate": 0.5}, 8 * GIB)
 
 
 def test_dense_model_refuses_moe_offload(tmp_path: Path) -> None:

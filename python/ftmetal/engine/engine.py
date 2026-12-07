@@ -27,6 +27,7 @@ import mlx.core as mx
 import numpy as np
 
 from ftmetal.attention import (
+    METADATA_ONLY_TYPES,
     attention_backend_info,
     check_attention_backend,
     create_attention_backend,
@@ -137,6 +138,11 @@ def resolve_moe_strategy(
             )
         return "fused"
     elif config.moe_strategy == "offload" or has_cache_flag:
+        if not get_model_spec(config.architecture).has_offload:
+            raise ValueError(
+                f"{config.architecture} has no MoE offload: --moe-strategy offload and the MoE "
+                "cache size flags do not apply (its experts stay resident)"
+            )
         return "offload"
     else:
         weights = checkpoint_bytes(state, rules)
@@ -193,7 +199,7 @@ class Engine:
         paged_types = frozenset(
             spec.attn_type
             for spec in config.model_config.kv_cache_group_specs()
-            if spec.attn_type is not AttnType.LINEAR
+            if spec.attn_type not in METADATA_ONLY_TYPES
         )
         check_attention_backend(config.attention_backend, config.page_size, paged_types)
 
@@ -392,6 +398,20 @@ class Engine:
                 )
                 logger.info(f"MoE offload: pool slots from the hot-expert table {table_path}")
             total_experts = len(moe_layers) * model_config.num_experts
+
+            def plan_slots(cache_size: int) -> SlotLayout:
+                return plan_slot_layout(
+                    cache_size,
+                    layouts,
+                    model_config.num_experts,
+                    model_config.num_experts_per_tok,
+                    grouping=config.moe_pool,
+                    counts=expert_counts,
+                    prefill_overlap=prefill_overlap,
+                    buffer_placement=config.moe_prefill_buffer,
+                    layer_order=model_config.moe_layer_order,
+                )
+
             cache_size = resolve_moe_cache_size(
                 config.moe_cache_size_flag(total_experts),
                 report=BudgetReport(
@@ -403,10 +423,7 @@ class Engine:
                     encoder=encoder_reserve,
                 ),
                 reserve_pages=kv_reserve_pages(config.reserved_context_tokens, config.page_size),
-                # The widest row of each bank: the banks hold at most this much per slot.
-                slot_bytes=sum(
-                    max(layout[role].nbytes for layout in layouts) for role in layouts[0]
-                ),
+                bank_bytes=lambda num_slots: sum(plan_slots(num_slots).bank_bytes.values()),
                 staging_bytes=STAGING_BYTES,
                 num_layers=len(moe_layers),
                 num_experts=model_config.num_experts,
@@ -414,17 +431,9 @@ class Engine:
                 total_experts=total_experts,
                 prefill_overlap=prefill_overlap,
                 buffer_placement=config.moe_prefill_buffer,
+                layer_order=model_config.moe_layer_order,
             )
-            slot_layout = plan_slot_layout(
-                cache_size,
-                layouts,
-                model_config.num_experts,
-                model_config.num_experts_per_tok,
-                grouping=config.moe_pool,
-                counts=expert_counts,
-                prefill_overlap=prefill_overlap,
-                buffer_placement=config.moe_prefill_buffer,
-            )
+            slot_layout = plan_slots(cache_size)
             experts_bytes = sum(slot_layout.bank_bytes.values()) + STAGING_BYTES
             overlap_note = (
                 f"prefills of {config.moe_prefill_overlap_min_tokens} tokens or more read "

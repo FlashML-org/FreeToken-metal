@@ -28,8 +28,10 @@ from ftmetal.moe.slot_pools import (
     MoePoolGrouping,
     PrefillBufferPlacement,
     SlotLayout,
+    SlotPool,
     find_expert_counts,
     initial_experts,
+    layer_visits,
     min_cache_size,
     plan_slot_layout,
     read_expert_counts,
@@ -233,6 +235,120 @@ def test_caps_and_steps() -> None:
     per_layer_pools = qwen_layout(7168, "per-layer")
     assert (per_layer_pools.max_decode_rows, per_layer_pools.max_lookup_tokens) == (22, 22)
     assert per_layer_pools.step_starts(22) == []
+
+
+# Eight layers whose middle four run three times, and Inkling 2 Mini's 24 with 12.
+LOOP_ORDER = (0, 1, *(2, 3, 4, 5) * 3, 6, 7)
+MINI_ORDER = (*range(6), *range(6, 18), *range(6, 18), *range(6, 18), *range(18, 24))
+
+
+def loop_layout(cache_size: int, grouping: MoePoolGrouping) -> SlotLayout:
+    return plan_slot_layout(
+        cache_size,
+        uniform(8),
+        8,
+        2,
+        grouping=grouping,
+        counts=None,
+        prefill_overlap=True,
+        buffer_placement="overlay",
+        layer_order=LOOP_ORDER,
+    )
+
+
+def test_a_layer_order_counts_each_visit() -> None:
+    options = {"prefill_overlap": True, "buffer_placement": "overlay"}
+    # One token's two experts at each of 16 calls, a layer run three times six of its eight.
+    assert min_cache_size(8, 8, 2, **options) == 16
+    assert min_cache_size(8, 8, 2, layer_order=LOOP_ORDER, **options) == 32
+    with pytest.raises(ValueError, match="cannot hold .* per layer and visit .*at least 32$"):
+        loop_layout(31, "unified")
+    # Evenly per layer, none under its floor: five each is under the core's six, which they
+    # keep, and the others share the rest.
+    per_layer = loop_layout(40, "per-layer")
+    runs = {pool.layers[0]: pool.num_slots for pool in per_layer.pools}
+    assert [runs[layer_id] for layer_id in range(8)] == [4, 4, 6, 6, 6, 6, 4, 4]
+    assert per_layer.layer_order == LOOP_ORDER
+    assert (per_layer.max_decode_rows, per_layer.max_lookup_tokens) == (1, 2)
+    at_the_floor = loop_layout(32, "per-layer")
+    runs = {pool.layers[0]: pool.num_slots for pool in at_the_floor.pools}
+    assert [runs[layer_id] for layer_id in range(8)] == [2, 2, 6, 6, 6, 6, 2, 2]
+    # One pool: one row's 32 experts fit its 40 slots, two rows' 48 do not.
+    unified = loop_layout(40, "unified")
+    assert (unified.max_decode_rows, unified.max_lookup_tokens) == (1, None)
+    assert unified.step_starts(1) == []
+    # Two rows a call: a layer's later visits add what it has not routed yet, nothing once all
+    # eight; the 40 slots are full at call 9, so the first layer after them starts a step.
+    assert unified.step_starts(2) == [14]
+    # Every expert of a layer a call: five layers a step, the second step's four core layers
+    # once for all their visits.
+    assert unified.step_starts(4) == [5, 15]
+    # Seven each is over every floor; a core layer's two rows route all eight experts.
+    even = loop_layout(58, "per-layer")
+    runs = {pool.layers[0]: pool.num_slots for pool in even.pools}
+    assert [runs[layer_id] for layer_id in range(8)] == [8, 8, 7, 7, 7, 7, 7, 7]
+    assert even.max_decode_rows == 1
+    assert loop_layout(58, "unified").max_decode_rows == 3
+    with pytest.raises(ValueError, match="does not run each of 8"):
+        plan_slot_layout(
+            40,
+            uniform(8),
+            8,
+            2,
+            grouping="unified",
+            counts=None,
+            layer_order=LOOP_ORDER[:-1],
+            **options,
+        )
+    with pytest.raises(ValueError, match="runs a layer twice in a row"):
+        layer_visits(3, (0, 1, 1, 2))
+
+
+def test_the_looped_release_split() -> None:
+    """Inkling 2 Mini at half its 3072 experts: half of every layer's, the core's too."""
+    half = plan_slot_layout(
+        1536,
+        uniform(24),
+        128,
+        8,
+        grouping="per-layer",
+        counts=None,
+        prefill_overlap=True,
+        buffer_placement="overlay",
+        layer_order=MINI_ORDER,
+    )
+    runs = {pool.layers[0]: pool.num_slots for pool in half.pools}
+    assert [runs[layer_id] for layer_id in range(24)] == [64] * 24
+    # 8 experts at each of 48 calls: 384 slots a row, four rows in 1536.
+    unified = dataclasses.replace(half, pools=[merged_pool(half)])
+    assert unified.max_decode_rows == 4
+
+
+def test_a_hot_expert_split_keeps_every_visits_floor() -> None:
+    """Layer 1 runs twice: two of its experts are its floor, and the slots past the floors go
+    to the most routed experts beyond them (layer 0's 5, then layer 2's second 4)."""
+    counts = np.array([[10, 1, 5, 0], [3, 3, 9, 2], [4, 4, 4, 4]], dtype=np.int64)
+    layout = plan_slot_layout(
+        6,
+        uniform(3),
+        4,
+        1,
+        grouping="per-layer",
+        counts=counts,
+        prefill_overlap=False,
+        buffer_placement="overlay",
+        layer_order=(0, 1, 2, 1),
+    )
+    runs = {pool.layers[0]: pool.num_slots for pool in layout.pools}
+    assert [runs[layer_id] for layer_id in range(3)] == [2, 2, 2]
+    assert layout.max_decode_rows == 1
+
+
+def merged_pool(layout: SlotLayout) -> SlotPool:
+    """Every layer of layout in one pool."""
+    first = layout.pools[0]
+    layers = sorted(layer_id for pool in layout.pools for layer_id in pool.layers)
+    return dataclasses.replace(first, layers=layers, first_slot=0, num_slots=layout.num_slots)
 
 
 def test_initial_experts() -> None:

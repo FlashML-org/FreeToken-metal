@@ -2,8 +2,9 @@
 
 Port of FreeToken attention/__init__.py. Divergences: creators take the group's spec,
 its pool and the page table (no global context at construction); LINEAR always gets
-LinearAttnBackend, which only builds metadata (FreeToken's backend-driven type); there
-is no prefill,decode pair and no auto resolution: two kernel sets on one machine, chosen
+LinearAttnBackend, which only builds metadata (FreeToken's backend-driven type), and a
+window state WindowStateBackend, which does the same for its rows; there is no
+prefill,decode pair and no auto resolution: two kernel sets on one machine, chosen
 by name, each serving the paged types (FULL, SWA, QSA) with one instance per type.
 """
 
@@ -50,6 +51,8 @@ class BackendInfo:
 
 
 SUPPORTED_ATTENTION_BACKENDS = Registry[BackendCreator]("Attention Backend")
+# The types whose backend only builds metadata, whatever backend is named.
+METADATA_ONLY_TYPES = frozenset({AttnType.LINEAR, AttnType.WINDOW_STATE})
 
 
 @SUPPORTED_ATTENTION_BACKENDS.register(
@@ -133,12 +136,16 @@ def create_attention_backend(
     page_table: np.ndarray,
     page_size: int,
 ) -> BaseAttnBackend:
-    """The backend for spec's type: LINEAR's metadata builder, else the named backend after
-    the capability check."""
+    """The backend for spec's type: LINEAR's or WINDOW_STATE's metadata builder, else the
+    named backend after the capability check."""
     if spec.attn_type is AttnType.LINEAR:
         from ftmetal.attention.linear import LinearAttnBackend
 
         return LinearAttnBackend(pool, page_size)
+    elif spec.attn_type is AttnType.WINDOW_STATE:
+        from ftmetal.attention.window_state import WindowStateBackend
+
+        return WindowStateBackend(pool, page_table)
     else:
         check_attention_backend(backend, page_size, frozenset({spec.attn_type}))
         return SUPPORTED_ATTENTION_BACKENDS[backend](config, spec, pool, page_table, page_size)
@@ -149,6 +156,7 @@ __all__ = [
     "BackendInfo",
     "SUPPORTED_ATTENTION_BACKENDS",
     "attention_backend_info",
+    "METADATA_ONLY_TYPES",
     "check_attention_backend",
     "create_attention_backend",
     "validate_attn_backend",

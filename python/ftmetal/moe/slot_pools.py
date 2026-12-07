@@ -6,7 +6,9 @@ per layer or by a hot-expert table (how often each layer's experts are routed: t
 directory's own, profiled locally, else the one shipped for the model) summed over its layers.
 Every bank (an array role of the layouts) is one raw byte buffer: the two prefill buffers of a
 whole layer of its widest rows each, over the pools that come first or before them, then each
-pool's rows in its own layout, pools of the widest slots first.
+pool's rows in its own layout, pools of the widest slots first. A forward may run a layer more
+than once (a looped model: layer_order, FreeToken's): the visits of a layer share its slots, so
+what a step may route and the floors count each layer once per visit.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Literal
 
@@ -57,9 +60,9 @@ class SlotPool:
 @dataclass(frozen=True, kw_only=True)
 class SlotLayout:
     """The pools in slot order, the experts of each prefill buffer (0: none) and its bytes in
-    each bank (from byte 0, the second right after the first), and each bank's bytes and
+    each bank (from byte 0, the second right after the first), each bank's bytes and
     width: a bank is [bank_bytes / width, width] bytes, every row of it a whole number of
-    width (MLX sizes an axis in int32)."""
+    width (MLX sizes an axis in int32); and the MoE layer of each MoE call of one forward."""
 
     pools: list[SlotPool]
     buffer_size: int
@@ -68,6 +71,7 @@ class SlotLayout:
     buffer_bytes: dict[str, int]
     bank_bytes: dict[str, int]
     bank_widths: dict[str, int]
+    layer_order: tuple[int, ...]
 
     @property
     def num_slots(self) -> int:
@@ -88,16 +92,26 @@ class SlotLayout:
         """The pools' first slots, then num_slots."""
         return [pool.first_slot for pool in self.pools] + [self.num_slots]
 
-    @property
+    @cached_property
     def max_decode_rows(self) -> int | None:
         """The most rows a decode may take: then even all-distinct experts fit every pool's
-        layers at once, and the decode runs as one step, as a graph replay must. None: every
-        pool holds all its layers' experts."""
-        caps = [
-            pool.num_slots // (len(pool.layers) * self.top_k)
-            for pool in self.pools
-            if pool.num_slots < len(pool.layers) * self.num_experts
-        ]
+        layers at once, each as often as the forward visits it (up to all of the layer's), and
+        the decode runs as one step, as a graph replay must. None: every pool holds all its
+        layers' experts."""
+        visits = layer_visits(len(self.layer_pools), self.layer_order)
+        caps: list[int] = []
+        for pool in self.pools:
+            if pool.num_slots < len(pool.layers) * self.num_experts:
+                rows = 1
+                while (
+                    sum(
+                        min(self.num_experts, visits[layer_id] * rows * self.top_k)
+                        for layer_id in pool.layers
+                    )
+                    <= pool.num_slots
+                ):
+                    rows += 1
+                caps.append(rows - 1)
         return min(caps) if caps else None
 
     @property
@@ -111,17 +125,39 @@ class SlotLayout:
         return min(caps) if caps else None
 
     def step_starts(self, num_rows: int) -> list[int]:
-        """The layers that start a new step of a lookup forward of num_rows rows: each step's
-        layers hold their worst case, all-distinct experts, in their pools at once."""
-        experts_per_layer = min(self.num_experts, num_rows * self.top_k)
+        """The MoE calls (indices into layer_order) that start a new step of a lookup forward
+        of num_rows rows: each step's layers hold their worst case, all-distinct experts at
+        every visit, in their pools at once."""
+        pairs = min(self.num_experts, num_rows * self.top_k)
+        layer_pools = self.layer_pools
         used = [0] * len(self.pools)
+        routed = [0] * len(layer_pools)
         starts: list[int] = []
-        for layer_id, pool_id in enumerate(self.layer_pools):
-            if used[pool_id] + experts_per_layer > self.pools[pool_id].num_slots:
-                starts.append(layer_id)
+        for call, layer_id in enumerate(self.layer_order):
+            pool_id = layer_pools[layer_id]
+            more = min(self.num_experts, routed[layer_id] + pairs) - routed[layer_id]
+            if used[pool_id] + more > self.pools[pool_id].num_slots:
+                starts.append(call)
                 used = [0] * len(self.pools)
-            used[pool_id] += experts_per_layer
+                routed = [0] * len(layer_pools)
+                more = pairs
+            used[pool_id] += more
+            routed[layer_id] += more
         return starts
+
+
+def layer_visits(num_layers: int, layer_order: tuple[int, ...] = ()) -> list[int]:
+    """How often one forward runs each MoE layer; layer_order (the layer of each MoE call):
+    once each when empty. No two calls in a row are one layer's: an overlap prefill reads the
+    next call's layer into the other prefill buffer while this call's is in use."""
+    if not layer_order:
+        return [1] * num_layers
+    visits = [layer_order.count(layer_id) for layer_id in range(num_layers)]
+    if min(visits) == 0 or max(layer_order) >= num_layers or min(layer_order) < 0:
+        raise ValueError(f"the MoE layer order {layer_order} does not run each of {num_layers}")
+    if any(layer_id == after for layer_id, after in zip(layer_order, layer_order[1:])):
+        raise ValueError(f"the MoE layer order {layer_order} runs a layer twice in a row")
+    return visits
 
 
 def find_expert_counts(
@@ -150,19 +186,34 @@ def read_expert_counts(path: Path, num_layers: int, num_experts: int) -> np.ndar
 
 
 def split_runs(
-    num_slots: int, num_layers: int, num_experts: int, top_k: int, counts: np.ndarray | None
+    num_slots: int, visits: list[int], num_experts: int, top_k: int, counts: np.ndarray | None
 ) -> list[int]:
-    """num_slots over the layers: one token's experts each, then the rest to the most routed
-    (layer, expert) pairs of counts beyond those, or evenly without counts."""
+    """num_slots over the layers (visits: how often a forward runs each): one token's experts
+    at every visit each, then the rest to the most routed (layer, expert) pairs of counts
+    beyond those, or without counts evenly per layer (a layer run three times no more than one
+    run once, which an even split per visit would starve)."""
+    num_layers = len(visits)
     if num_slots >= num_layers * num_experts:
         return [num_experts] * num_layers
+    floor = np.minimum(top_k * np.array(visits), num_experts)
     if counts is None:
-        base, extra = divmod(num_slots, num_layers)
-        return [base + (layer_id < extra) for layer_id in range(num_layers)]
-    floor = min(top_k, num_experts)
+        # A layer whose even share is under its floor keeps the floor; the others share the rest.
+        fixed: set[int] = set()
+        while True:
+            open_layers = [layer_id for layer_id in range(num_layers) if layer_id not in fixed]
+            left = num_slots - sum(int(floor[layer_id]) for layer_id in fixed)
+            base, extra = divmod(left, len(open_layers))
+            under = {layer_id for layer_id in open_layers if floor[layer_id] > base}
+            if not under:
+                break
+            fixed |= under
+        runs = [int(slots) for slots in floor]
+        for position, layer_id in enumerate(open_layers):
+            runs[layer_id] = base + (position < extra)
+        return runs
     rank_in_layer = np.argsort(np.argsort(-counts, axis=1, kind="stable"), axis=1, kind="stable")
-    rest = np.where(rank_in_layer < floor, -1, counts).ravel()
-    hottest = np.argsort(-rest, kind="stable")[: num_slots - num_layers * floor]
+    rest = np.where(rank_in_layer < floor[:, None], -1, counts).ravel()
+    hottest = np.argsort(-rest, kind="stable")[: num_slots - int(floor.sum())]
     return (floor + np.bincount(hottest // num_experts, minlength=num_layers)).tolist()
 
 
@@ -173,10 +224,12 @@ def min_cache_size(
     *,
     prefill_overlap: bool,
     buffer_placement: PrefillBufferPlacement,
+    layer_order: tuple[int, ...] = (),
 ) -> int:
-    """The fewest slots a layout takes: one token's experts per layer, and the two prefill
-    buffers of a whole layer each over them or beside them."""
-    floor = num_layers * min(top_k, num_experts)
+    """The fewest slots a layout takes: one token's experts per layer and visit, and the two
+    prefill buffers of a whole layer each over them or beside them."""
+    visits = layer_visits(num_layers, layer_order)
+    floor = sum(min(top_k * count, num_experts) for count in visits)
     if not prefill_overlap:
         return floor
     elif buffer_placement == "overlay":
@@ -213,25 +266,30 @@ def plan_slot_layout(
     counts: np.ndarray | None,
     prefill_overlap: bool,
     buffer_placement: PrefillBufferPlacement,
+    layer_order: tuple[int, ...] = (),
 ) -> SlotLayout:
     """cache_size slots (fewer once every expert fits) of the layers of layouts (their bank
     arrays per expert, one set of roles) as pools and, with prefill overlap unless every
-    expert fits, two prefill buffers of a whole layer each."""
+    expert fits, two prefill buffers of a whole layer each. layer_order: the MoE layer of each
+    MoE call of one forward; empty: each layer once, in order."""
     num_layers = len(layouts)
     roles = list(layouts[0])
     assert all(list(layout) == roles for layout in layouts), "the layouts share their banks"
+    visits = layer_visits(num_layers, layer_order)
     floor = min_cache_size(
         num_layers,
         num_experts,
         top_k,
         prefill_overlap=prefill_overlap,
         buffer_placement=buffer_placement,
+        layer_order=layer_order,
     )
     if cache_size < floor:
         buffers = " and the two prefill buffers" if prefill_overlap else ""
+        visit = " and visit" if max(visits) > 1 else ""
         raise ValueError(
-            f"{cache_size} expert slots cannot hold one token's experts per layer{buffers}: give "
-            f"at least {floor}"
+            f"{cache_size} expert slots cannot hold one token's experts per layer{visit}"
+            f"{buffers}: give at least {floor}"
         )
     if prefill_overlap and cache_size < num_layers * num_experts:
         buffer_size = num_experts
@@ -240,7 +298,7 @@ def plan_slot_layout(
     is_dedicated = buffer_placement == "dedicated"
     runs = split_runs(
         cache_size - (2 * buffer_size if is_dedicated else 0),
-        num_layers,
+        visits,
         num_experts,
         top_k,
         counts,
@@ -299,6 +357,7 @@ def plan_slot_layout(
         buffer_bytes=buffer_bytes,
         bank_bytes={role: max(bank_end[role], 2 * buffer_bytes[role]) for role in roles},
         bank_widths=widths,
+        layer_order=layer_order or tuple(range(num_layers)),
     )
 
 
@@ -331,6 +390,7 @@ __all__ = [
     "bank_layouts",
     "find_expert_counts",
     "initial_experts",
+    "layer_visits",
     "min_cache_size",
     "plan_slot_layout",
     "read_expert_counts",

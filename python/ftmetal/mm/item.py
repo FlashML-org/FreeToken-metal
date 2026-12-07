@@ -26,10 +26,11 @@ class MMItem:
     hash: int
     pad_value: int
     offsets: list[tuple[int, int]]
-    # The processor's [patches, patch_dim] pixels, Qwen VL's bf16 as uint16 bits and Gemma4's
-    # float32 (FreeToken's dtypes); None once this request will not encode them.
+    # The processor's [patches, patch_dim] pixels, Qwen VL's bf16 as uint16 bits, Gemma4's and
+    # Inkling 2's float32; None once this request will not encode them.
     feature: np.ndarray | None
-    # Qwen VL: the (t, h, w) patch grid before the spatial merge.
+    # Qwen VL: the (t, h, w) patch grid before the spatial merge; Inkling 2: (1, rows, cols)
+    # of its soft tokens.
     grid_thw: tuple[int, int, int] | None = None
     # Gemma4: each patch's int32 (x, y), [patches, 2], and the soft tokens they pool into.
     position_ids: np.ndarray | None = None

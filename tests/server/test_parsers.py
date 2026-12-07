@@ -76,6 +76,32 @@ REASONING_CASES: list[tuple[str, bool, list[str], str, str, str]] = [
         "hi there",
     ),
     ("minimax_m3", False, ["\n</mm:th", "ink>Hello"], "", "Hello", "Hello"),
+    # Inkling 2 writes every segment's role token; a tool segment loses its header and stays
+    # delimited for the tool parser.
+    (
+        "inkling2",
+        False,
+        [
+            "<|message_model|><|content_thin",
+            "king|>Let me think.<|end_mes",
+            "sage|><|message_model|><|content_text|>The ans",
+            "wer.<|end_message|><|content_model_end_sampling|>",
+        ],
+        "Let me think.",
+        "The answer.",
+        "The answer.",
+    ),
+    (
+        "inkling2",
+        False,
+        [
+            "<|message_model|><|content_thinking|>A tool.<|end_message|><|message_model|>get_wea",
+            'ther<|content_invoke_tool_json|>{"name":"get_weather","args":{}}<|end_message|>',
+        ],
+        "A tool.",
+        '<|content_invoke_tool_json|>{"name":"get_weather","args":{}}<|end_message|>',
+        '<|content_invoke_tool_json|>{"name":"get_weather","args":{}}<|end_message|>',
+    ),
 ]
 
 
@@ -167,6 +193,17 @@ TOOL_CALL_CASES: list[tuple[str, list[str], str, list[tuple[str, dict[str, JsonV
         ['Checking.<|tool_call>call:get_weather{city:<|"|>Par', 'is<|"|>,days:3}<tool_call|>'],
         "Checking.",
         [("get_weather", {"city": "Paris", "days": 3})],
+    ),
+    (
+        "inkling2",
+        [
+            'Checking.<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Par',
+            'is","days":3}}<|end_mes',
+            'sage|><|content_invoke_tool_json|>{"name":"get_time","args":{"zone":"CET"}}',
+            "<|end_message|>",
+        ],
+        "Checking.",
+        [("get_weather", {"city": "Paris", "days": 3}), ("get_time", {"zone": "CET"})],
     ),
 ]
 

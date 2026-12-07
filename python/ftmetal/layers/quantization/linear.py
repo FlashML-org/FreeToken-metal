@@ -8,7 +8,9 @@ apply reads the arrays
 by role from a mapping (the layer itself) rather than the layer's attributes, and the layer adds
 its bias after apply, MLX's quantized matmul taking none. The affine method runs one token as
 qmv_rows (kernel/gemm/affine/affine_qmv_rows: MLX's qmv_fast at one output row per simdgroup, the
-same values) where it takes the shape (FTMETAL_QMV_ROWS), else MLX's quantized matmul.
+same values) where it takes the shape (FTMETAL_QMV_ROWS), else MLX's quantized matmul. An
+unquantized linear with a wider output dtype (FreeToken's bf16_linear with an fp32 output) runs a
+few rows as kernel/gemm/unquantized/bf16_linear, else MLX's matmul of its inputs in that dtype.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import mlx.core as mx
 
 from ftmetal.env import read_env
 from ftmetal.kernel.gemm.affine.affine_qmv_rows import qmv_rows, supports_qmv_rows
+from ftmetal.kernel.gemm.unquantized.bf16_linear import bf16_linear
 from ftmetal.layers.base import BaseOP
 from ftmetal.layers.quantization.config import AffineScheme, FpBlockScheme, QuantScheme
 
@@ -39,6 +42,12 @@ def qmv_rows_min_rows() -> int | None:
         return int(value)
 
 
+# Up to how many rows a linear with an fp32 output runs as bf16_linear. Measured on the M4 Pro at
+# Inkling 2's router (128 outputs of 2304 bf16 inputs): ahead of MLX's fp32 matmul of the cast
+# inputs up to 16 rows, behind from 32.
+BF16_LINEAR_MAX_ROWS = 16
+
+
 @partial(mx.compile, shapeless=True)
 def scale_output(y: mx.array, output_scale: mx.array) -> mx.array:
     """y times its float32 output scale, broadcast, in y's dtype."""
@@ -47,12 +56,14 @@ def scale_output(y: mx.array, output_scale: mx.array) -> mx.array:
 
 @dataclass(frozen=True, kw_only=True)
 class LinearConfig:
-    """What a linear method sizes and computes by: the shape, the scheme and the float dtype."""
+    """What a linear method sizes and computes by: the shape, the scheme and the float dtype;
+    out_dtype, when given, is an unquantized product's wider dtype (summed in it)."""
 
     in_features: int
     out_features: int
     scheme: QuantScheme | None
     dtype: mx.Dtype
+    out_dtype: mx.Dtype | None = None
 
 
 class LinearMethod(ABC):
@@ -74,7 +85,23 @@ class UnquantizedLinearMethod(LinearMethod):
         layer.weight = mx.zeros((cfg.out_features, cfg.in_features), dtype=cfg.dtype)
 
     def apply(self, weights: Mapping[str, mx.array], x: mx.array) -> mx.array:
-        return x @ weights["weight"].T
+        weight = weights["weight"]
+        out_dtype = self.cfg.out_dtype
+        if out_dtype is None or out_dtype == weight.dtype:
+            return x @ weight.T
+        elif self.uses_bf16_linear(weight, x):
+            return bf16_linear(x, weight)
+        else:
+            return x.astype(out_dtype) @ weight.astype(out_dtype).T
+
+    def uses_bf16_linear(self, weight: mx.array, x: mx.array) -> bool:
+        """Whether apply runs x as bf16_linear: a few rows in the weight's dtype, for fp32."""
+        return (
+            self.cfg.out_dtype == mx.float32
+            and x.ndim == 2
+            and x.shape[0] <= BF16_LINEAR_MAX_ROWS
+            and x.dtype == weight.dtype
+        )
 
 
 class AffineLinearMethod(LinearMethod):

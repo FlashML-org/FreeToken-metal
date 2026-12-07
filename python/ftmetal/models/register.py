@@ -79,6 +79,20 @@ GEMMA4_VISION = EncoderSpec(
 )
 
 
+# Inkling 2's tower, measured on Inkling 2 Mini in bf16: 13.7 widths per patch plus 40 MiB
+# above the weights and the float32 pixels; model.visual. in the release's layout,
+# vision_tower. in an mlx-vlm or oQ conversion's, model.vision_tower. in an mlx-lm one's.
+INKLING2_VISION = EncoderSpec(
+    "vision",
+    "vision_config",
+    ("image",),
+    ("model.visual.", "vision_tower.", "model.vision_tower.", "visual."),
+    activation_widths=15,
+    mlp_rows=4096,
+    mlp_widths=2,
+)
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     module: str
@@ -89,6 +103,10 @@ class ModelSpec:
     # read, with where each expert of the tensors it stacks, splits or renames lies in the
     # checkpoint; None: the family loads the MLX layout only.
     mlx_layout: str | None = None
+    # A function giving the MLX quantization section of a checkpoint in that layout from the
+    # one its config stores (None: a release in its maker's own format), where that one names
+    # the checkpoint's modules or leaves some out; None: the config's.
+    quantization: str | None = None
     # "module:Class" turning the checkpoint's images into items; None: the family takes no
     # multimodal input.
     mm_processor: str | None = None
@@ -154,6 +172,16 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
     "FlintForCausalLM": ModelSpec(
         "ftmetal.models.flint", "FlintForCausalLM", mlx_layout="mlx_layout", has_offload=True
     ),
+    "Inkling2LoopForConditionalGeneration": ModelSpec(
+        "ftmetal.models.inkling2",
+        "Inkling2LoopForCausalLM",
+        mlx_layout="mlx_layout",
+        quantization="quantization",
+        mm_processor="ftmetal.mm.processors.inkling2:Inkling2MMProcessor",
+        encoders=(INKLING2_VISION,),
+        has_offload=True,
+        serves_exports=False,
+    ),
 }
 
 
@@ -203,6 +231,9 @@ def read_checkpoint(architecture: str, model_path: str) -> Checkpoint:
         state, expert_bytes = mlx_layout(state)
     quantization = config_dict(config, "quantization")
     export_config = config_dict(config, "quantization_config")
+    if spec.quantization is not None:
+        family_quantization = getattr(importlib.import_module(spec.module), spec.quantization)
+        quantization = family_quantization(state, quantization)
     if quantization is not None or export_config is None:
         state, scaled = rewrite_global_scales(state)
         quant = QuantConfig.from_checkpoint(quantization, list(state))

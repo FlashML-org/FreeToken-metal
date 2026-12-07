@@ -1,19 +1,21 @@
 """Routed experts: resident banks or an offload cache's, run by the layer's MoE method.
 
 Port of FreeToken layers/moe.py (MoELayer, OffloadMoELayer). Divergences: routing is computed by
-the model and handed to forward; the experts are one gate_up_proj bank (gate_proj and up_proj
-banks under it when the checkpoint stores them in different schemes) and one down_proj bank per
-layer, gated by silu or gelu_tanh, which the MoE method of layers/quantization/moe.py allocates
-and runs. OffloadMoELayer serves its experts from the context's offload cache, whose layers
-share one set of banks (gate and up apart in all layers once one keeps them apart), and holds
-only its method's resident arrays. A decode or copy-miss forward gathers the slots its lookup
-returns from its pool's rows, unsorted (below four rows per expert the per-row matvec is the
-fast path); an overlap prefill sorts its pairs and reads each expert at its byte offsets in the
-banks (the expert-sorted kernels), its prefill buffers and the order of its reads and layers
-kept by the host, where FreeToken waits on CUDA events. A decode under split_lookup whose method
-has the pending kernels issues its lookup instead (layers/quantization/moe_pending.py). A
-forward given a shared expert (FreeToken's model computes it apart) adds its output, gated when
-it has a gate, which apply_pending fuses into its last kernel.
+the model and handed to forward; the experts are one gate_up_proj bank (gate_proj and up_proj banks
+under it when the checkpoint stores them in different schemes) and one down_proj bank per layer,
+gated by silu, gelu_tanh or a softcapped silu, which the MoE method of layers/quantization/moe.py
+allocates and runs. OffloadMoELayer serves its experts from the context's offload cache, whose
+layers share one set of banks (gate and up apart in all layers once one keeps them apart), and
+holds only its method's resident arrays. A decode or copy-miss forward gathers the slots its lookup
+returns from its pool's rows, unsorted (below four rows per expert the per-row matvec is the fast
+path); an overlap prefill sorts its pairs and reads each expert at its byte offsets in the banks
+(the expert-sorted kernels), its prefill buffers and the order of its reads and layers kept by the
+host, where FreeToken waits on CUDA events. A decode under split_lookup whose method has the
+pending kernels issues its lookup instead (layers/quantization/moe_pending.py). A model may run
+an offload layer more than once per forward (a looped model): each call takes its step from the
+cache (OffloadMoeCache.prefill_step, FreeToken's). A forward given a
+shared expert (FreeToken's model computes it apart) adds its output, gated when it has a gate,
+which apply_pending fuses into its last kernel.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from ftmetal.layers.base import BaseOP
 from ftmetal.layers.quantization.moe import (
     AffineMoEMethod,
     ExpertSchemes,
+    MoEActivation,
     MoEConfig,
     SharedExpertForward,
     moe_method,
@@ -61,12 +64,13 @@ class MoELayer(BaseOP):
         intermediate_size: int,
         *,
         schemes: ExpertSchemes,
-        activation: Literal["silu", "gelu_tanh"] = "silu",
+        activation: MoEActivation = "silu",
         dtype: mx.Dtype = mx.bfloat16,
         strategy: Literal["resident", "offload"] = "resident",
+        softcaps: tuple[float, float] | None = None,
     ) -> None:
         """An offload layer holds its method's resident arrays alone: its offload cache holds
-        the banks."""
+        the banks. softcaps: the softcap_silu activation's (gate cap, up cap)."""
         super().__init__()
         cfg = MoEConfig(
             num_experts=num_experts,
@@ -77,6 +81,7 @@ class MoELayer(BaseOP):
             activation=activation,
             dtype=dtype,
             strategy=strategy,
+            softcaps=softcaps,
         )
         self.quant_method = moe_method(cfg)
         self.quant_method.create_weights(self)
@@ -105,8 +110,9 @@ class OffloadMoELayer(MoELayer):
         intermediate_size: int,
         *,
         schemes: ExpertSchemes,
-        activation: Literal["silu", "gelu_tanh"] = "silu",
+        activation: MoEActivation = "silu",
         dtype: mx.Dtype = mx.bfloat16,
+        softcaps: tuple[float, float] | None = None,
     ) -> None:
         """moe_layer_id: the layer's index among the model's MoE layers, the cache's layer."""
         super().__init__(
@@ -118,6 +124,7 @@ class OffloadMoELayer(MoELayer):
             activation=activation,
             dtype=dtype,
             strategy="offload",
+            softcaps=softcaps,
         )
         self.moe_layer_id = moe_layer_id
 
@@ -169,23 +176,22 @@ class OffloadMoELayer(MoELayer):
         the unrouted reads are dropped and the next layer's start; its MoE runs as a command
         buffer of its own once its routed experts are in, a short prefill's experts in slots
         first, during the reads (OffloadMoeCache.resident_first)."""
-        if self.moe_layer_id == 0:
-            cache.begin_prefill_forward()
+        step = cache.prefill_step(self.moe_layer_id)
         # One evaluation signals once all its arrays are done: the routing alone first, so the
         # host has it before the prediction and the shared expert run.
         mx.async_eval(hidden_states, topk_weights, topk_ids)
-        predicted = cache.predict_prefill_routing(self.moe_layer_id, hidden_states)
+        predicted = cache.predict_prefill_routing(self.moe_layer_id, hidden_states, step)
         if predicted is not None:
             mx.async_eval(predicted)
         shared = None if shared_expert is None else shared_expert(hidden_states)
         if shared is not None:
             mx.async_eval(*(array for array in shared if array is not None))
-        cache.route_prefill_layer(self.moe_layer_id, topk_ids, predicted)
+        cache.route_prefill_layer(self.moe_layer_id, topk_ids, predicted, step)
         banks = {**cache.banks, **cache.layer_pairs(self.moe_layer_id), **resident}
         method = self.quant_method
         first = cache.resident_first(self.moe_layer_id)
         if first is None:
-            expert_bytes = cache.expert_bytes(self.moe_layer_id)
+            expert_bytes = cache.expert_bytes(self.moe_layer_id, step)
             out = method.apply_sorted(banks, hidden_states, topk_weights, topk_ids, expert_bytes)
         else:
             # The experts in slots run during the reads, the others once they are in.
@@ -200,10 +206,10 @@ class OffloadMoELayer(MoELayer):
                 ahead_bytes,
             )
             mx.async_eval(split.head)
-            expert_bytes = cache.expert_bytes(self.moe_layer_id)
+            expert_bytes = cache.expert_bytes(self.moe_layer_id, step)
             out = method.apply_sorted_rest(banks, split, topk_weights, topk_ids, expert_bytes)
         mx.async_eval(out)
-        cache.end_prefill_layer(self.moe_layer_id, out)
+        cache.end_prefill_layer(self.moe_layer_id, out, step)
         return out if shared is None else add_shared_output(out, *shared)
 
 
