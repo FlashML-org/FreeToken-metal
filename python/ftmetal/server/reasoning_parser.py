@@ -1067,9 +1067,6 @@ class Inkling2ReasoningParser(BaseReasoningParser):
                 if tok is not None or len(buf) > INKLING_HEADER_SPAN or final:
                     # not a header after all: what followed <|message_model|> is content
                     self._mode = "seek"
-                    if tok is None:
-                        emit("content", buf)
-                        self._buffer = ""
                     continue
                 break
             # body
@@ -1078,13 +1075,15 @@ class Inkling2ReasoningParser(BaseReasoningParser):
                 hold = 0 if final else _inkling_hold_len(buf)
                 emit(self._kind, buf[: len(buf) - hold])
                 self._buffer = buf[len(buf) - hold :]
-                if final and self._kind == "tool":
-                    content.append(INKLING_END)
                 break
             emit(self._kind, buf[:pos])
             if self._kind == "tool":
                 content.append(INKLING_END)
             self._buffer = buf[pos + len(INKLING_END) :] if tok == INKLING_END else buf[pos:]
+            self._mode = "seek"
+        if final and self._mode == "body" and self._kind == "tool":
+            # a tool segment the generation left open still closes for the tool parser
+            content.append(INKLING_END)
             self._mode = "seek"
         return ReasoningParseResult(reasoning_text="".join(reasoning), normal_text="".join(content))
 

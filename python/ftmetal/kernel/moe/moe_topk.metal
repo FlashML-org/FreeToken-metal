@@ -2,9 +2,10 @@
 // in registers: lane l holds experts l, l + 32, ...
 // (PER of them). Each lane keeps its best expert (ties to its lowest); a pick takes the simdgroup's
 // best (ties to the lowest expert) and only the winning lane rescans its own, so the serial
-// selection reads no threadgroup memory and takes no barrier. With SELECTION_BIAS (the header
-// defines it 0 or 1) the picks rank by probability + bias[expert] and the weights stay the
+// selection reads no threadgroup memory and takes no barrier. With SELECTION_BIAS
+// ({{SELECTION_BIAS}} is substituted per variant) the picks rank by probability + bias[expert] and the weights stay the
 // probabilities, in OutT; a renormalized weight is p / (sum + norm_eps) * scale.
+#define SELECTION_BIAS {{SELECTION_BIAS}}
 constexpr int PER = (E + 31) / 32;
 const uint row = thread_position_in_grid.x / 32;
 const int lane = thread_index_in_simdgroup;

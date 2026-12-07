@@ -189,6 +189,8 @@ def parse_args(text: dict[str, object]) -> Inkling2Args:
     )
     if swa_geometry != (num_heads, num_kv_heads, head_dim):
         raise ValueError("inkling2 window and global layers of different head geometry")
+    if not args.is_swa(0):
+        raise ValueError("an inkling2 global layer 0 is not served")
     block = args.block_size
     if args.loop_start <= 0 or args.loop_start % block != 0 or args.loop_end % block != 0:
         raise ValueError(
@@ -211,7 +213,9 @@ def parse_config(config: dict[str, object], quant: QuantConfig | None = None) ->
     rotary = RotaryConfig(
         head_dim=args.head_dim, rotary_dim=args.head_dim, max_position=max_position, base=0.0
     )
-    architectures = config_str_list(config, "architectures") or ["Inkling2LoopForCausalLM"]
+    architectures = config_str_list(config, "architectures") or [
+        "Inkling2LoopForConditionalGeneration"
+    ]
     vision = config_dict(config, "vision_config")
     if vision is not None:
         vision = {**vision, "intermediate_size": intermediate_size(vision)}

@@ -102,6 +102,27 @@ REASONING_CASES: list[tuple[str, bool, list[str], str, str, str]] = [
         '<|content_invoke_tool_json|>{"name":"get_weather","args":{}}<|end_message|>',
         '<|content_invoke_tool_json|>{"name":"get_weather","args":{}}<|end_message|>',
     ),
+    # A tool segment the generation left open still closes for the tool parser.
+    (
+        "inkling2",
+        False,
+        [
+            "<|message_model|>get_weather<|content_invoke_tool_json|>",
+            '{"name":"get_weather","args":{}}',
+        ],
+        "",
+        '<|content_invoke_tool_json|>{"name":"get_weather","args":{}}<|end_message|>',
+        '<|content_invoke_tool_json|>{"name":"get_weather","args":{}}<|end_message|>',
+    ),
+    # No content marker within a header's span: text, and a marker split after it is still one.
+    (
+        "inkling2",
+        False,
+        ["<|message_model|>" + "x" * 300 + "<|end_mes", "sage|>tail"],
+        "",
+        "x" * 300 + "tail",
+        "x" * 300 + "tail",
+    ),
 ]
 
 

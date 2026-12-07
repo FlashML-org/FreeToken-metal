@@ -12,8 +12,8 @@ explicitly; the block states are a list of arrays, an MLX array not being writte
 a gate's two projections are stored in fp32, so each is one fp32 product; a later pass's
 messages are always mixed four at a time; the final mix runs on each request's last row
 only; the router's weights, renormalized in fp32 from its fp32 logits, round to the model's
-dtype before the experts, which FreeToken hands them in fp32; one class serves both
-architectures and builds the vision tower when the config has one (an image's rows enter
+dtype before the experts, which FreeToken hands them in fp32; the model builds the vision
+tower when the config has one (an image's rows enter
 after the embedding norm, as in FreeToken's _NormedEmbedding). As in FreeToken, the experts'
 inputs stay unquantized and the final logits are a product in the model's dtype cast to fp32,
 where the release's quantization config names quantized activations and an fp32 product, and

@@ -26,16 +26,14 @@ KERNEL = metal_kernel(
     name="moe_topk",
     input_names=["gates"],
     output_names=["ids", "scores"],
-    source=SOURCE,
-    header="#define SELECTION_BIAS 0\n",
+    source=SOURCE.replace("{{SELECTION_BIAS}}", "0"),
 )
 
 BIAS_KERNEL = metal_kernel(
     name="moe_topk_bias",
     input_names=["gates", "bias", "norm_eps", "scale"],
     output_names=["ids", "scores"],
-    source=SOURCE,
-    header="#define SELECTION_BIAS 1\n",
+    source=SOURCE.replace("{{SELECTION_BIAS}}", "1"),
 )
 
 

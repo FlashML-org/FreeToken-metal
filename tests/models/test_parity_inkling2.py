@@ -239,6 +239,7 @@ REFUSED_VARIANTS: list[tuple[str, object]] = [
     ("use_gate_bias", False),
     ("attn_res_normalize_values", False),
     ("use_value_norm_no_gamma", False),
+    ("local_layer_ids", [2, 4, 6]),
 ]
 
 
