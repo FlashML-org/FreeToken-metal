@@ -135,21 +135,31 @@ def default_mma() -> MhaPrefillMma:
 
 
 def threadgroup_memory_bytes(
-    head_dim: int, block_k: int, head_split: int, itemsize: int, kv_shared: bool, num_passes: int
+    head_dim: int,
+    block_k: int,
+    head_split: int,
+    itemsize: int,
+    kv_shared: bool,
+    num_passes: int,
+    kv_int8: bool,
 ) -> int:
     """mha_prefill.metal's threadgroup arrays: K transposed [D / num_passes, BK] and V
     [BK, D / num_passes] with rows padded by 16 bytes (one buffer for both when kv_shared),
-    and with a head split each simdgroup's [8, BK] fp32 partial scores."""
+    with a head split each simdgroup's [8, BK] fp32 partial scores, and over int8 pools the
+    block's [BK, 2] fp32 scales."""
     columns = head_dim // num_passes
     key_bytes = columns * block_k * itemsize
     value_bytes = block_k * (columns + 16 // itemsize) * itemsize
     staged_bytes = max(key_bytes, value_bytes) if kv_shared else key_bytes + value_bytes
     num_simdgroups = THREADGROUP_ROWS // FRAGMENT_ROWS * head_split
     score_bytes = num_simdgroups * FRAGMENT_ROWS * block_k * 4 if head_split > 1 else 0
-    return staged_bytes + score_bytes
+    scale_bytes = block_k * 2 * 4 if kv_int8 else 0
+    return staged_bytes + score_bytes + scale_bytes
 
 
-def staging_plan(head_dim: int, itemsize: int, mma: MhaPrefillMma) -> tuple[int, int, bool, int]:
+def staging_plan(
+    head_dim: int, itemsize: int, mma: MhaPrefillMma, kv_int8: bool
+) -> tuple[int, int, bool, int]:
     """(head_split, block_k, kv_shared, num_passes): the largest key block whose staging
     fits, in separate K and V buffers when both fit; matmul2d keeps 16-key blocks and
     stages them in column passes instead."""
@@ -164,7 +174,7 @@ def staging_plan(head_dim: int, itemsize: int, mma: MhaPrefillMma) -> tuple[int,
         ]
     for block_k, kv_shared, num_passes in options:
         staged = threadgroup_memory_bytes(
-            head_dim, block_k, head_split, itemsize, kv_shared, num_passes
+            head_dim, block_k, head_split, itemsize, kv_shared, num_passes, kv_int8
         )
         if staged <= THREADGROUP_MEMORY_BYTES:
             return head_split, block_k, kv_shared, num_passes
@@ -204,7 +214,9 @@ def flash_prefill(
     assert num_heads % num_kv_heads == 0 and num_heads // num_kv_heads <= THREADGROUP_ROWS
     assert head_dim <= MAX_HEAD_DIM
     mma = default_mma() if mma is None else mma
-    head_split, block_k, kv_shared, num_passes = staging_plan(head_dim, q.dtype.size, mma)
+    head_split, block_k, kv_shared, num_passes = staging_plan(
+        head_dim, q.dtype.size, mma, kv_scale is not None
+    )
     return _C.flash_prefill(
         q,
         k_cache,
@@ -284,7 +296,9 @@ def flash_prefill_qsa(
     assert head_dim <= MAX_HEAD_DIM and page_table.shape[0] == 1
     assert visible.shape[1] * block_size >= first_position + q.shape[0]
     mma = default_mma() if mma is None else mma
-    head_split, block_k, kv_shared, num_passes = staging_plan(head_dim, q.dtype.size, mma)
+    head_split, block_k, kv_shared, num_passes = staging_plan(
+        head_dim, q.dtype.size, mma, kv_scale is not None
+    )
     tiles, blocks, counts, bits = qsa_prefill_lists(
         visible, first_position, num_heads, num_kv_heads
     )

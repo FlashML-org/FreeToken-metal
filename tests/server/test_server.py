@@ -1000,6 +1000,8 @@ def test_flint_follows_its_config_not_its_path(
 FLAG_CASES: list[tuple[list[str], str, str | float | None]] = [
     ([], "cache_type", "radix"),
     (["--cache-type", "naive"], "cache_type", "naive"),
+    ([], "kv_cache_dtype", "auto"),
+    (["--kv-cache-dtype", "int8"], "kv_cache_dtype", "int8"),
     ([], "swa_windows", None),
     (["--swa-windows", "12"], "swa_windows", 12),
     ([], "linear_state_checkpoints", None),
@@ -1050,6 +1052,7 @@ REFUSED_FLAG_CASES: list[tuple[list[str], str]] = [
     (["--moe-victim-cache-gib", "-1"], "expected auto or a non-negative number"),
     (["--moe-victim-cache-gib", "inf"], "expected auto or a non-negative number"),
     (["--moe-victim-memory", "anonymous"], "invalid choice"),
+    (["--kv-cache-dtype", "fp8"], "invalid choice: 'fp8'"),
 ]
 
 

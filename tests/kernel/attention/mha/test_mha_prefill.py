@@ -236,16 +236,6 @@ def filled_pool(
     return k_cache, v_cache, page_table
 
 
-def quantized_pool(k_cache: mx.array, v_cache: mx.array) -> tuple[mx.array, mx.array, mx.array]:
-    """The pools as int8 codes and their (K, V) scales [slots, Hkv, 2]; a NaN row becomes
-    nonzero codes at a NaN scale."""
-    is_unread = mx.isnan(k_cache[..., :1])
-    k_codes, k_scale = kv_quantize_ref(mx.where(is_unread, 1.0, k_cache))
-    v_codes, v_scale = kv_quantize_ref(mx.where(is_unread, 1.0, v_cache))
-    kv_scale = mx.where(is_unread, mx.nan, mx.concatenate([k_scale, v_scale], axis=-1))
-    return k_codes, v_codes, kv_scale
-
-
 @pytest.mark.parametrize("mma", MMAS)
 @pytest.mark.parametrize("case", CASES, ids=str)
 def test_matches_sdpa(case: Case, mma: MhaPrefillMma) -> None:
@@ -270,7 +260,12 @@ def test_matches_sdpa(case: Case, mma: MhaPrefillMma) -> None:
     kv_scale = None
     keys, values = k_cache, v_cache
     if case.kv_int8:
-        k_cache, v_cache, kv_scale = quantized_pool(k_cache, v_cache)
+        # Int8 codes and their (K, V) scales [slots, Hkv, 2]; an unread row keeps nonzero
+        # codes at a NaN scale.
+        is_unread = mx.isnan(k_cache[..., :1])
+        k_cache, k_scale = kv_quantize_ref(mx.where(is_unread, 1.0, k_cache))
+        v_cache, v_scale = kv_quantize_ref(mx.where(is_unread, 1.0, v_cache))
+        kv_scale = mx.where(is_unread, mx.nan, mx.concatenate([k_scale, v_scale], axis=-1))
         keys, values = k_cache * kv_scale[..., 0:1], v_cache * kv_scale[..., 1:2]
     out = flash_prefill(
         q, k_cache, v_cache, table, tiles, case.page_size, scale, window, mma, ends, sinks, kv_scale

@@ -165,8 +165,9 @@ def main() -> int:
         call = PrefillCall(shape, cached_len, extend_len, rng)
         q = mx.random.normal((extend_len, shape.num_heads, shape.head_dim)).astype(mx.bfloat16)
         mx.eval(q)
-        kv_bytes = 2 * len(call.slots) * shape.num_kv_heads * shape.head_dim
-        kv_bytes *= call.k_cache.dtype.size
+        vector_bytes = shape.head_dim * call.k_cache.dtype.size
+        vector_bytes += 0 if call.kv_scale is None else 4
+        kv_bytes = 2 * len(call.slots) * shape.num_kv_heads * vector_bytes
         visible = np.arange(cached_len + 1, cached_len + extend_len + 1)
         visible_pairs = int((visible if window is None else np.minimum(visible, window)).sum())
         flops = 4 * shape.num_heads * shape.head_dim * visible_pairs

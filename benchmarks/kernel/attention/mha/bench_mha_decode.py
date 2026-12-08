@@ -110,8 +110,8 @@ def main() -> int:
             )
             timings.append(seconds)
         per_length, fixed = timings
-        kv_bytes = 2 * args.batch_size * seq_len * args.num_kv_heads * args.head_dim
-        kv_bytes *= k_cache.dtype.size
+        vector_bytes = args.head_dim * k_cache.dtype.size + (0 if kv_scale is None else 4)
+        kv_bytes = 2 * args.batch_size * seq_len * args.num_kv_heads * vector_bytes
         print(
             f"seq_len {seq_len}: per-length {per_length * 1e6:.1f} us "
             f"({kv_bytes / per_length / 1e9:.0f} GB/s), "
