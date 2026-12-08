@@ -24,8 +24,9 @@ from typing import Literal
 import mlx.core as mx
 
 from ftmetal.attention.metadata import AttnType
+from ftmetal.kernel.attention.mha.mha_decode import MAX_PARTITIONS
 from ftmetal.kvcache.base import PoolCost
-from ftmetal.models.config import MoeStrategy
+from ftmetal.models.config import ModelConfig, MoeStrategy
 from ftmetal.models.loader import config_int
 from ftmetal.models.register import EncoderSpec
 from ftmetal.moe.slot_pools import PrefillBufferPlacement, min_cache_size
@@ -45,11 +46,13 @@ IN_FLIGHT_STEPS = 2
 # A MoE offload's overlap prefill waits for the step before it, so one step's activations
 # are in flight (an inference, to check against the real model's peak memory).
 OFFLOAD_IN_FLIGHT_STEPS = 1
-# The decode CommandGraphs' shared arena, rounded up from Qwen3.6-35B-A3B at a 256k-token
-# page table: 1.05 MiB at batch size 1 and 8.30 MiB at 8, nearly all flash-decode
-# partials (their partition count follows the page-table width).
+# The decode CommandGraphs' shared arena holds a row's fullest barrier segment: the
+# flash-decode partials of the widest attention (fp32, at the partition cap a long page table
+# reaches), or the vocabulary-sized fp32 temporaries the logits' last operations leave, two
+# under a softcap. Measured a row on the M4 Pro: Qwen3.6-35B-A3B 1.05 MiB and Gemma 4 26B-A4B
+# 2.03 MiB, both partials. An eighth more covers the small blocks beside either.
 GRAPH_FIXED_BYTES = 4 << 20
-GRAPH_BYTES_PER_ROW = 5 << 18
+GRAPH_LOGIT_TEMPORARIES = 2
 # Host memory beyond Metal's working set that an auto victim cache leaves the system. On the
 # 48 GB M4 Pro (10.56 GiB beyond it) the 4.56 GiB this leaves the cache ran the 2026-11-02
 # victim cache A/B (single-turn cells, agentic replay) without swap and nearly no purges; an
@@ -108,10 +111,14 @@ def encoder_reserve_bytes(
     return encoder.fixed_bytes + max_patches * per_patch + mlp_chunk
 
 
-def graph_reserve_bytes(max_graph_bs: int) -> int:
-    """What decode graphs up to batch size max_graph_bs keep: the arena they share, and
-    the few buffers they pin."""
-    return GRAPH_FIXED_BYTES + max_graph_bs * GRAPH_BYTES_PER_ROW
+def graph_reserve_bytes(max_graph_bs: int, model_config: ModelConfig) -> int:
+    """What the model's decode graphs up to batch size max_graph_bs keep: the arena they
+    share, and the few buffers they pin."""
+    head_dim = max(spec.head_dim for spec in model_config.kv_cache_group_specs())
+    partials = model_config.num_qo_heads * head_dim * MAX_PARTITIONS * mx.float32.size
+    logits = GRAPH_LOGIT_TEMPORARIES * model_config.vocab_size * mx.float32.size
+    row = max(partials, logits)
+    return GRAPH_FIXED_BYTES + max_graph_bs * (row + row // 8)
 
 
 def budget_line(label: str, num_bytes: int) -> str:
@@ -321,8 +328,8 @@ __all__ = [
     "ACTIVATION_BYTES_PER_TOKEN",
     "ACTIVATION_FIXED_BYTES",
     "ATTENTION_SCORE_BYTES",
-    "GRAPH_BYTES_PER_ROW",
     "GRAPH_FIXED_BYTES",
+    "GRAPH_LOGIT_TEMPORARIES",
     "IN_FLIGHT_STEPS",
     "OFFLOAD_IN_FLIGHT_STEPS",
     "POOL_LABELS",

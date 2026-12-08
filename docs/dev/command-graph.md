@@ -169,14 +169,15 @@ moves the blocks of every graph into one shared buffer:
    clean logits bit for bit, or the startup fails.
 
 Constants, pinned temporaries and pipelines stay pinned. `GraphArena.nbytes`, the arena plus every
-graph's pinned bytes, must fit `graph_reserve_bytes(max_bs)` = 4 MiB + 1.25 MiB per row of the top
-bucket (`engine/cache_budget.py`), which the memory budget sets aside before the paged pools. The
-4 MiB and 1.25 MiB were rounded up from Qwen3.6-35B-A3B at a 256k-token page table: 1.05 MiB at
-batch size 1 and 8.30 MiB at 8, nearly all flash-decode partials. Flash-decode's partition count
-follows the page-table width up to 64 partitions (64k keys), so a 256k table is already at the cap:
-about 1 MiB per row for 16 query heads of head dim 256 in fp32. A model with more query heads ×
-head dim per row can exceed the reserve at larger batch sizes (Gemma4's head-dim-512 global layers
-need about 2 MiB per row). Per-replay logits and step inputs,
+graph's pinned bytes, must fit `graph_reserve_bytes(max_bs, model_config)` = 4 MiB + the model's
+row for each row of the top bucket (`engine/cache_budget.py`), which the memory budget sets aside
+before the paged pools. A row of the arena is the step's fullest barrier segment, and the reserve
+takes the larger of two for it, plus an eighth: the flash-decode partials of the widest attention
+(query heads × head dim × 64 partitions in fp32; the partition count follows the page-table width
+up to 64, which a 64k-key table reaches), and two vocabulary-sized fp32 temporaries, what a logit
+softcap leaves after the last layer. Measured: Qwen3.6-35B-A3B 1.05 MiB a row (16 heads of head
+dim 256: 1.00 MiB of partials) and 33.2 MiB at 32 rows; Gemma 4 26B-A4B 2.03 MiB (its
+head-dim-512 global layers: 2.00 MiB). Per-replay logits and step inputs,
 and the peak during capture, are outside it. The checks compare logits only, on the capture batch: a
 read-before-write that shows only in pool contents is not caught.
 

@@ -252,7 +252,9 @@ class Engine:
             )
         use_graphs = config.command_graph and can_capture
         graph_bs_list = determine_graph_bs(config.max_running_req) if use_graphs else []
-        graph_reserve = graph_reserve_bytes(max(graph_bs_list)) if graph_bs_list else 0
+        graph_reserve = (
+            graph_reserve_bytes(max(graph_bs_list), config.model_config) if graph_bs_list else 0
+        )
 
         working_set = mx.device_info()["max_recommended_working_set_size"]
         assert isinstance(working_set, int)
@@ -302,7 +304,9 @@ class Engine:
         if self.lookup_model is not None:
             limit = self.lookup_model.max_lookup_rows
             graph_bs_list = [bs for bs in graph_bs_list if bs <= limit]
-            graph_reserve = graph_reserve_bytes(max(graph_bs_list)) if graph_bs_list else 0
+            graph_reserve = (
+                graph_reserve_bytes(max(graph_bs_list), config.model_config) if graph_bs_list else 0
+            )
         moe_layers: list[OffloadMoELayer] = []
         layouts: list[dict[str, BankSpec]] = []
         expert_source: ExpertSource | None = None

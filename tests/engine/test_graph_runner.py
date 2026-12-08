@@ -154,7 +154,7 @@ def test_graph_reserve_exceeded_fails_the_startup(
     model = build_reference(seed=24)
     save_checkpoint(model, tmp_path, quantization=None)
     # Room for the arena of batch size 2, not for that of 4.
-    monkeypatch.setattr(engine, "graph_reserve_bytes", lambda max_graph_bs: 20_000)
+    monkeypatch.setattr(engine, "graph_reserve_bytes", lambda max_graph_bs, model_config: 20_000)
     with pytest.raises(RuntimeError, match="graph reserve"):
         Engine(engine_config(tmp_path, max_running_req=4, command_graph=True))
 

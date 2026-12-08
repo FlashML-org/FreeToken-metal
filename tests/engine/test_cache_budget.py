@@ -29,6 +29,7 @@ import pytest
 from ftmetal.attention.metadata import AttnType
 from ftmetal.engine.cache_budget import (
     GIB,
+    GRAPH_FIXED_BYTES,
     IN_FLIGHT_STEPS,
     OFFLOAD_IN_FLIGHT_STEPS,
     BudgetReport,
@@ -378,13 +379,13 @@ def test_graph_reserve_comes_off_the_paged_pools() -> None:
         config.max_extend_tokens, model_config.num_qo_heads, IN_FLIGHT_STEPS
     )
     budget = memory_budget_bytes(WORKING_SET_BYTES, None)
-    graphs = graph_reserve_bytes(8)
+    graphs = graph_reserve_bytes(8, model_config)
     without = plan_budget(budget, WEIGHTS_BYTES, activations, 0, costs)
     with_graphs = plan_budget(budget, WEIGHTS_BYTES, activations, graphs, costs)
     assert without.paged_bytes - with_graphs.paged_bytes == graphs
     assert "graphs" not in "".join(without.lines())
     lines = with_graphs.lines()
-    assert lines.index("graphs          0.01 GiB") == lines.index("activations     5.25 GiB") + 1
+    assert lines.index("graphs          0.02 GiB") == lines.index("activations     5.25 GiB") + 1
 
 
 # The vision_config fields the encoder reserve reads, the same in Qwen3.6-35B-A3B's and
@@ -529,6 +530,20 @@ WINDOW_BUDGET_CASES = [
 ]
 
 
+def test_graph_reserve_follows_the_models_attention_and_vocabulary() -> None:
+    """A row is the larger of the flash-decode partials (query heads x head dim x 64 partitions
+    in fp32) and two fp32 rows of the vocabulary, plus an eighth; it covers the arena the model
+    was measured to take a row."""
+    qwen = parse_config(QWEN3_6_TEXT_CONFIG)
+    gemma = parse_gemma4_config(GEMMA4_26B_TEXT_CONFIG)
+    # Qwen3.6: 1.00 MiB of partials under 2 x 248320 x 4 bytes of logits.
+    assert graph_reserve_bytes(1, qwen) - GRAPH_FIXED_BYTES == 1_986_560 * 9 // 8
+    # Gemma 4: 16 x 512 x 64 x 4 bytes of the global layers' partials, as much as its logits.
+    assert graph_reserve_bytes(1, gemma) - GRAPH_FIXED_BYTES == 2_097_152 * 9 // 8
+    for model_config, measured_row in ((qwen, 1.05 * MIB), (gemma, 2.03 * MIB)):
+        assert graph_reserve_bytes(32, model_config) >= 32 * measured_row
+
+
 def test_gemma4_window_pool_beside_the_global_pages() -> None:
     model_config = parse_gemma4_config(GEMMA4_26B_TEXT_CONFIG)
     for case in WINDOW_BUDGET_CASES:
@@ -585,7 +600,7 @@ OFFLOAD_BUDGET_CASES = [
         None,
         True,
         "offload",
-        5678,
+        5676,
         [
             "budget         16.10 GiB",
             "weights         1.28 GiB",
@@ -714,7 +729,7 @@ def offload_budget(
     model_config = parse_config(QWEN3_6_TEXT_CONFIG)
     costs = pool_costs(model_config.kv_cache_group_specs(), config)
     budget = memory_budget_bytes(WORKING_SET_BYTES, config.memory_ratio)
-    graphs = graph_reserve_bytes(config.max_running_req)
+    graphs = graph_reserve_bytes(config.max_running_req, model_config)
     reserve_pages = kv_reserve_pages(DEFAULT_RESERVED_CONTEXT_TOKENS, config.page_size)
     resident = BudgetReport(
         budget=budget,
