@@ -15,11 +15,14 @@ from ftmetal.attention.metadata import AttnType
 from ftmetal.engine.config import EngineConfig
 from ftmetal.kvcache import create_pools, pool_costs
 from ftmetal.kvcache.mha_pool import MHAKVCache
+from ftmetal.kvcache.swa_pool import SWA_RETAIN_GAP
 from ftmetal.kvcache.window_state_pool import (
     RESERVED_ROWS,
     SENTINEL_ROW,
     TRASH_ROW,
     WindowStatePool,
+    radix_state_num_rows,
+    state_per_req_floor,
 )
 from ftmetal.models.config import KVCacheGroupSpec
 
@@ -104,12 +107,12 @@ class SizingCase(NamedTuple):
 # floor is page_ceil(3 + 16) + 2 x 3 + 3 pages: 28 rows in token pages, 38 in 4-token pages.
 # Naive: 4 floors and the reserved rows. Radix: 3 floors, the reserved rows and 19 / 32 of the
 # window pool's slots (26 windows by default, 28 in 4-token pages), each resume point keeping 19
-# rows where it keeps 32 window slots.
+# rows (20 in 4-token pages: whole pages) where it keeps 32 window slots.
 SIZING_CASES = [
     SizingCase("naive", "naive", 1, None, 4 * 28 + 2),
     SizingCase("naive in 4-token pages", "naive", 4, None, 4 * 38 + 2),
     SizingCase("radix, the default windows", "radix", 1, None, 3 * 28 + 247 + 2),
-    SizingCase("radix, the default in 4-token pages", "radix", 4, None, 3 * 38 + 266 + 2),
+    SizingCase("radix, the default in 4-token pages", "radix", 4, None, 3 * 38 + 280 + 2),
     SizingCase("radix follows --swa-windows", "radix", 1, 18, 3 * 28 + 171 + 2),
 ]
 
@@ -136,3 +139,12 @@ def test_kv_cost_prices_what_from_spec_allocates() -> None:
         assert cost == (0, allocated), case.label
         # The mapping covers the FULL pool's slots, dummy page included.
         assert len(pool.full_to_row) == full_pool.num_tokens
+
+
+@pytest.mark.parametrize(("page_size", "rows"), [(1, 19), (16, 32), (32, 32), (64, 64)])
+def test_a_cached_resume_point_is_priced_in_whole_pages(page_size: int, rows: int) -> None:
+    """A state window of 3 and the retain gap of 16, as the cache keeps them: rounded up to
+    pages. The window pool here holds one resume point."""
+    outer_window = 1024 - SWA_RETAIN_GAP
+    num_rows = radix_state_num_rows(3, outer_window, page_size, 1, num_swa_tokens=1025)
+    assert num_rows - state_per_req_floor(3, page_size) - RESERVED_ROWS == rows

@@ -114,6 +114,27 @@ REASONING_CASES: list[tuple[str, bool, list[str], str, str, str]] = [
         '<|content_invoke_tool_json|>{"name":"get_weather","args":{}}<|end_message|>',
         '<|content_invoke_tool_json|>{"name":"get_weather","args":{}}<|end_message|>',
     ),
+    # A marker spelled inside one of a tool call's JSON strings is the string's text.
+    (
+        "inkling2",
+        False,
+        [
+            '<|message_model|>get_weather<|content_invoke_tool_json|>{"args":{"city":"a\\"<|end_mes',
+            'sage|>b"}}<|end_message|>',
+        ],
+        "",
+        '<|content_invoke_tool_json|>{"args":{"city":"a\\"<|end_message|>b"}}<|end_message|>',
+        '<|content_invoke_tool_json|>{"args":{"city":"a\\"<|end_message|>b"}}<|end_message|>',
+    ),
+    # A tool segment that breaks off inside a string stays open.
+    (
+        "inkling2",
+        False,
+        ['<|message_model|>get_weather<|content_invoke_tool_json|>{"args":{"city":"Par'],
+        "",
+        '<|content_invoke_tool_json|>{"args":{"city":"Par',
+        '<|content_invoke_tool_json|>{"args":{"city":"Par',
+    ),
     # No content marker within a header's span: text, and a marker split after it is still one.
     (
         "inkling2",
@@ -226,7 +247,27 @@ TOOL_CALL_CASES: list[tuple[str, list[str], str, list[tuple[str, dict[str, JsonV
         "Checking.",
         [("get_weather", {"city": "Paris", "days": 3}), ("get_time", {"zone": "CET"})],
     ),
+    # The block's end token inside a string is the string's; the text between blocks is kept.
+    (
+        "inkling2",
+        [
+            'Checking.<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"a<|end_mes',
+            'sage|>b","days":3}}<|end_message|>Then.<|content_invoke_tool_json|>',
+            '{"name":"get_time","args":{"zone":"CET"}}<|end_message|>Done.',
+        ],
+        "Checking.Then.Done.",
+        [("get_weather", {"city": "a<|end_message|>b", "days": 3}), ("get_time", {"zone": "CET"})],
+    ),
 ]
+
+
+def test_an_inkling2_call_cut_off_keeps_the_arguments_that_parse() -> None:
+    parser = FunctionCallParser(TOOLS, "inkling2")
+    parser.parse_stream_events(
+        '<|content_invoke_tool_json|>{"name":"get_weather","args":{"days":3,"city":"Par'
+    )
+    assert parser.finalize_stream() == []
+    assert parser.unstreamed_arguments(0) == '{"days": 3, "city": "Par"}'
 
 
 @pytest.mark.parametrize(("name", "chunks", "content", "calls"), TOOL_CALL_CASES)

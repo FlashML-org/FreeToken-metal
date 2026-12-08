@@ -113,6 +113,17 @@ def test_transparent_pixels_show_the_checkerboard(tiny_model_dir: Path) -> None:
         assert np.all(right[row, col] == normalized(gray)), (row, col)
 
 
+def test_an_opaque_alpha_channel_changes_nothing(tiny_model_dir: Path) -> None:
+    processor = make_processor(tiny_model_dir)
+    rgba = noise(40, 40, channels=4)
+    rgba[..., 3] = 255
+    tokens = np.array([IMAGE_TOKEN_ID], np.int32)
+    (item,) = processor.apply(tokens, [png(rgba, "RGBA")]).mm_items
+    (plain,) = processor.apply(tokens, [png(rgba[..., :3])]).mm_items
+    assert item.feature is not None and plain.feature is not None
+    assert np.array_equal(item.feature, plain.feature)
+
+
 def test_a_half_transparent_pixel_blends_rounded_to_nearest(tiny_model_dir: Path) -> None:
     processor = make_processor(tiny_model_dir)
     rgba = np.zeros((40, 40, 4), dtype=np.uint8)

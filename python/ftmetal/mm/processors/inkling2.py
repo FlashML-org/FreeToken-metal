@@ -102,14 +102,17 @@ class Inkling2MMProcessor(MMProcessor):
         """image in RGB, its transparent pixels blended onto the gray checkerboard."""
         if not image.has_transparency_data:
             return image.convert("RGB")
+        image = image.convert("RGBA")
+        if image.getextrema()[3][0] == 255:
+            # Opaque throughout (a screenshot saved with an alpha channel): the blend is the image.
+            return image.convert("RGB")
         else:
-            rgba = np.asarray(image.convert("RGBA"), dtype=np.int32)
+            # uint16 holds every term: color * alpha + gray * (255 - alpha) + 127 <= 65152.
+            rgba = np.asarray(image, dtype=np.uint16)
             height, width = rgba.shape[:2]
-            squares = (
-                np.arange(height)[:, None] // CHECKER_SIDE
-                + np.arange(width)[None, :] // CHECKER_SIDE
-            )
-            board = np.where(squares % 2 == 0, *CHECKER_GRAYS)[..., None]
+            rows = (np.arange(height) // CHECKER_SIDE % 2).astype(np.uint8)
+            cols = (np.arange(width) // CHECKER_SIDE % 2).astype(np.uint8)
+            board = np.array(CHECKER_GRAYS, np.uint16)[rows[:, None] ^ cols[None, :]][..., None]
             alpha = rgba[..., 3:]
             rgb = (rgba[..., :3] * alpha + board * (255 - alpha) + 127) // 255
             return Image.fromarray(rgb.astype(np.uint8), "RGB")

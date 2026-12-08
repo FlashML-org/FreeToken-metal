@@ -57,10 +57,11 @@ def radix_state_num_rows(
     window: int, outer_window: int, page_size: int, max_running_req: int, num_swa_tokens: int
 ) -> int:
     """The running requests' floor, the rows of as many cached resume points as the window
-    pool's num_swa_tokens slots hold (each keeps a window and the retain gap of both), and
-    the reserved rows."""
+    pool's num_swa_tokens slots hold (each keeps a window and the retain gap of both, this
+    pool's in whole pages), and the reserved rows."""
     floor = max_running_req * state_per_req_floor(window, page_size)
-    share = (window + SWA_RETAIN_GAP) / (outer_window + SWA_RETAIN_GAP)
+    kept = -(-(window + SWA_RETAIN_GAP) // page_size) * page_size
+    share = kept / (outer_window + SWA_RETAIN_GAP)
     return floor + math.ceil(share * (num_swa_tokens - 1)) + RESERVED_ROWS
 
 

@@ -48,6 +48,7 @@ from .reasoning_parser import (
     ATEM_START,
     atem_hold_len,
     atem_marker_inside,
+    inkling_json_string_state,
 )
 
 try:
@@ -3653,17 +3654,33 @@ class Inkling2Detector(BaseFormatDetector):
             parameters=json.dumps(args, ensure_ascii=False),
         )
 
+    def _block_end(self, text: str, body_at: int) -> int:
+        """Where the eot token of the block whose body starts at ``body_at`` is, -1 before it
+        arrives; one spelled inside a JSON string of the body is that string's text."""
+        end = text.find(self.eot_token, body_at)
+        while end != -1 and inkling_json_string_state(text[body_at:end]):
+            end = text.find(self.eot_token, end + 1)
+        return end
+
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
-        idx = text.find(self.bot_token)
-        if idx == -1:
-            return StreamingParseResult(normal_text=text.replace(self.eot_token, ""), calls=[])
-        pattern = rf"{re.escape(self.bot_token)}(.*?){re.escape(self.eot_token)}"
-        calls = [
-            call
-            for body in re.findall(pattern, text, re.DOTALL)
-            if (call := self._call(body, tools)) is not None
-        ]
-        return StreamingParseResult(normal_text=text[:idx].replace(self.eot_token, ""), calls=calls)
+        # the text outside the blocks, as streaming sends it; a block left open ends it
+        normal: list[str] = []
+        calls: list[ToolCallItem] = []
+        at = 0
+        while True:
+            start = text.find(self.bot_token, at)
+            end = -1 if start == -1 else self._block_end(text, start + len(self.bot_token))
+            if end == -1:
+                normal.append(text[at:] if start == -1 else text[at:start])
+                break
+            normal.append(text[at:start])
+            call = self._call(text[start + len(self.bot_token) : end], tools)
+            if call is not None:
+                calls.append(call)
+            at = end + len(self.eot_token)
+        return StreamingParseResult(
+            normal_text="".join(normal).replace(self.eot_token, ""), calls=calls
+        )
 
     def parse_streaming_increment(self, new_text: str, tools: List[Tool]) -> StreamingParseResult:
         self._buffer += new_text
@@ -3679,7 +3696,7 @@ class Inkling2Detector(BaseFormatDetector):
                 break
             normal.append(buf[:start])
             body_at = start + len(self.bot_token)
-            end = buf.find(self.eot_token, body_at)
+            end = self._block_end(buf, body_at)
             if end == -1:
                 self._buffer = buf[start:]
                 self._stream_args(buf[body_at:], tools, calls)
@@ -3748,6 +3765,20 @@ class Inkling2Detector(BaseFormatDetector):
             self.prev_tool_call_arr[-1]["arguments"] = json.loads(args)
         except json.JSONDecodeError:
             logger.warning(f"inkling2: tool call body is not JSON: {body[:200]!r}")
+            self._keep_partial_args(args)
+
+    def _keep_partial_args(self, args: str) -> None:
+        """A call the generation cut off keeps what parses of its streamed arguments."""
+        try:
+            self.prev_tool_call_arr[-1]["arguments"] = _partial_json_loads(args, Allow.ALL)[0]
+        except (MalformedJSON, JSONDecodeError):
+            pass
+
+    def finalize_streaming(self) -> List[ToolCallItem]:
+        """End-of-stream hook (FunctionCallParser.finalize_stream), for a block still open."""
+        if self._open is not None and not self._open["drop"]:
+            self._keep_partial_args(self._open["streamed"])
+        return []
 
 
 class FunctionCallParser:

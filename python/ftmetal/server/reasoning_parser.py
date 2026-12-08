@@ -977,6 +977,19 @@ def _inkling_hold_len(text: str) -> int:
     return best
 
 
+def inkling_json_string_state(text: str, state: int = 0) -> int:
+    """Where JSON ``text`` ends, entered in ``state``: 0 outside a string, 1 inside one, 2 inside
+    one after a backslash."""
+    for ch in text:
+        if state == 2:
+            state = 1
+        elif state == 1 and ch == "\\":
+            state = 2
+        elif ch == '"':
+            state = 1 - state
+    return state
+
+
 def _earliest(text: str, tokens) -> tuple[int, str | None]:
     best = (len(text), None)
     for tok in tokens:
@@ -1011,6 +1024,7 @@ class Inkling2ReasoningParser(BaseReasoningParser):
         )
         self._kind = "content"
         self._buffer = ""
+        self._json_state = 0  # inkling_json_string_state of the tool body emitted so far
 
     def detect_and_parse(self, text: str) -> ReasoningParseResult:
         clone = type(self)()
@@ -1041,6 +1055,7 @@ class Inkling2ReasoningParser(BaseReasoningParser):
             self._mode = "body"
             if self._kind == "tool":
                 content.append(INKLING_TOOL_JSON)
+                self._json_state = 0
 
         while self._buffer:
             buf = self._buffer
@@ -1070,10 +1085,20 @@ class Inkling2ReasoningParser(BaseReasoningParser):
                     continue
                 break
             # body
-            pos, tok = _earliest(buf, (INKLING_END, INKLING_EOS, INKLING_HEADER))
+            ends = (INKLING_END, INKLING_EOS, INKLING_HEADER)
+            pos, tok = _earliest(buf, ends)
+            if self._kind == "tool":
+                # a marker spelled inside one of the call's JSON strings is that string's text
+                while tok is not None and inkling_json_string_state(buf[:pos], self._json_state):
+                    after, tok = _earliest(buf[pos + 1 :], ends)
+                    pos += 1 + after
             if tok is None:
                 hold = 0 if final else _inkling_hold_len(buf)
                 emit(self._kind, buf[: len(buf) - hold])
+                if self._kind == "tool":
+                    self._json_state = inkling_json_string_state(
+                        buf[: len(buf) - hold], self._json_state
+                    )
                 self._buffer = buf[len(buf) - hold :]
                 break
             emit(self._kind, buf[:pos])
@@ -1082,8 +1107,10 @@ class Inkling2ReasoningParser(BaseReasoningParser):
             self._buffer = buf[pos + len(INKLING_END) :] if tok == INKLING_END else buf[pos:]
             self._mode = "seek"
         if final and self._mode == "body" and self._kind == "tool":
-            # a tool segment the generation left open still closes for the tool parser
-            content.append(INKLING_END)
+            # a tool segment the generation left open still closes for the tool parser, unless
+            # it broke off inside a string, where the tool parser would read the token as text
+            if self._json_state == 0:
+                content.append(INKLING_END)
             self._mode = "seek"
         return ReasoningParseResult(reasoning_text="".join(reasoning), normal_text="".join(content))
 
