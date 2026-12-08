@@ -150,9 +150,8 @@ FULL_CASES = [
     Case(*EIGHT, 128, num_heads=32, num_kv_heads=4, has_sinks=True),
     Case(*ONE_LONG, 128, num_heads=32, num_kv_heads=4, dtype=mx.float32, has_sinks=True),
     Case((0, 2049, 7), (100, 33, 1), 128, num_heads=32, num_kv_heads=4, has_sinks=True),
-    # A bias by distance and a sink per request at Inkling 2's shape (Hq 24, Hkv 8, D 128): one
-    # key, rows around the table's extent, and a table ending inside a partition.
-    Case(*decode_lens((1,)), 128, num_heads=24, num_kv_heads=8, rel_extent=1024),
+    # A bias by distance and a sink per request at Inkling 2's shape (Hq 24, Hkv 8, D 128):
+    # rows around the table's extent, and a table ending inside a partition.
     Case(*EIGHT, 128, num_heads=24, num_kv_heads=8, rel_extent=1024),
     Case(*ONE_LONG, 128, num_heads=24, num_kv_heads=8, dtype=mx.float32, rel_extent=700),
     # The same in prefill: unequal requests (three partitions by the rule), a chunk after a

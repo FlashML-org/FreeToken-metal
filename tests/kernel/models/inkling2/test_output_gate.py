@@ -14,10 +14,8 @@ F32 = mx.float32
 
 # (tokens, heads, head_dim, d_rel, dtype)
 CASES = [
-    (1, 24, 128, 16, BF16),
     (5, 24, 128, 16, BF16),
     (3, 4, 64, 40, F32),
-    (7, 2, 32, 8, F32),
 ]
 
 

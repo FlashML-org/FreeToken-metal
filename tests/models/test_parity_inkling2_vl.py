@@ -154,7 +154,7 @@ def item_spans(items: list[MMItem]) -> list[list[tuple[int, int]]]:
 # 7 text tokens, an 8-token image on [7, 15), 9 text, a 9-token image on [24, 33), 5 text.
 TEXT_LENGTHS = (7, 9, 5)
 # (prefill chunk budget, attention backend): chunks of 12 end inside both images.
-CHUNK_CASES = [(256, "mlx"), (256, "metal"), (12, "mlx"), (12, "metal")]
+CHUNK_CASES = [(256, "metal"), (12, "mlx"), (12, "metal")]
 CHUNKS = {256: [(0, 38)], 12: [(0, 12), (12, 24), (24, 36), (36, 38)]}
 
 

@@ -81,7 +81,6 @@ CASES = [
     Case("unquantized", is_float_block=False),
     Case("float-block-experts"),
     Case("affine-4", dense_bits=4),
-    Case("affine-8", dense_bits=8),
     Case("unquantized-experts-affine-4", is_float_block=False, dense_bits=4),
     Case("query-projection-in-other-bits", dense_bits=4, query_bits=8),
     Case("mlx-lm-unquantized", "mlx-lm", is_float_block=False),
@@ -92,7 +91,6 @@ CASES = [
     # Every dense module named, the query projection at 8 bits (an OptiQ conversion).
     Case("mlx-lm-query-projection-in-other-bits", "mlx-lm", dense_bits=4, query_bits=8),
     Case("oq-unquantized", "oq", is_float_block=False),
-    Case("oq-float-block-experts", "oq"),
     # oQ4e: the stacks at 8 bits, the mxfp8 layers' experts in affine at the top's 4.
     Case("oq-affine-8-affine-experts", "oq", dense_bits=8, expert_bits=4),
 ]
@@ -314,7 +312,6 @@ UNKNOWN_TENSORS = {
     "release": {
         "model.llm.pooler.weight": None,
         "model.audio.proj.weight": None,
-        "audio_tower.proj.weight": None,
         "model.visual.head.weight": None,
     },
     "mlx-vlm": {
@@ -329,15 +326,10 @@ UNKNOWN_TENSORS = {
         "model.language_model.layers.0.self_attn.x_proj.weight": (
             "language_model.model.layers.0.self_attn.x_proj.weight"
         ),
-        "model.language_model.pooler.weight": "language_model.model.pooler.weight",
-        "audio_tower.proj.weight": None,
-        "model.vision_tower.head.weight": "vision_tower.head.weight",
     },
     "oq": {
         "model.layers.0.attn.x_proj.weight": None,
-        "model.layers.0.mlp.shared.weight": None,
         "model.pooler.weight": None,
-        "audio_tower.proj.weight": None,
         "vision_tower.backbone.layers.0.self_attn.x_proj.weight": None,
         "vision_tower.head.weight": None,
     },

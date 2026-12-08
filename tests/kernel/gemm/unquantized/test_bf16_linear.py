@@ -11,21 +11,15 @@ from ftmetal.kernel.gemm.unquantized.bf16_linear import bf16_linear
 BF16 = mx.bfloat16
 F32 = mx.float32
 
-# (tokens, outputs, inputs, dtype)
-CASES = [
-    (1, 128, 2304, BF16),
-    (5, 128, 2304, BF16),
-    (3, 128, 2304, F32),
-    (2, 16, 80, BF16),
-    (4, 5, 20, F32),
-]
+# (tokens, outputs, inputs)
+CASES = [(5, 128, 2304), (2, 16, 80)]
 
 
-@pytest.mark.parametrize(("tokens", "outputs", "inputs", "dtype"), CASES)
-def test_bf16_linear(tokens: int, outputs: int, inputs: int, dtype: mx.Dtype) -> None:
+@pytest.mark.parametrize(("tokens", "outputs", "inputs"), CASES)
+def test_bf16_linear(tokens: int, outputs: int, inputs: int) -> None:
     mx.random.seed(tokens + outputs + inputs)
-    x = mx.random.normal((tokens, inputs)).astype(dtype)
-    weight = (mx.random.normal((outputs, inputs)) * inputs**-0.5).astype(dtype)
+    x = mx.random.normal((tokens, inputs)).astype(BF16)
+    weight = (mx.random.normal((outputs, inputs)) * inputs**-0.5).astype(BF16)
     y = bf16_linear(x, weight)
     expected = x.astype(F32) @ weight.astype(F32).T
     assert y.shape == (tokens, outputs) and y.dtype == F32

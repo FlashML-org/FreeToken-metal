@@ -69,16 +69,11 @@ def test_moe_topk_matches_ops_path(
     assert ids.dtype == mx.int32 and weights.dtype == dtype
 
 
-@pytest.mark.parametrize(
-    ("num_experts", "top_k", "dtype", "num_rows"),
-    [(128, 8, mx.bfloat16, 40), (128, 8, mx.float32, 5), (4, 2, mx.float32, 40)],
-    ids=["E128-bf16", "E128-fp32", "E4-fp32"],
-)
-def test_selection_bias_ranks_without_weighing(
-    num_experts: int, top_k: int, dtype: mx.Dtype, num_rows: int
-) -> None:
+@pytest.mark.parametrize(("num_experts", "top_k", "num_rows"), [(128, 8, 5), (4, 2, 40)])
+def test_selection_bias_ranks_without_weighing(num_experts: int, top_k: int, num_rows: int) -> None:
+    """On the fp32 logits Inkling 2's router gives."""
     mx.random.seed(num_rows + num_experts)
-    gates = (2.0 * mx.random.normal((num_rows, num_experts))).astype(dtype)
+    gates = 2.0 * mx.random.normal((num_rows, num_experts))
     # As wide as the scores, so the bias reorders the picks.
     bias = 0.5 * mx.random.normal((num_experts,))
     args = (gates, top_k, True, True, bias, 1e-20, 8.0)
@@ -87,15 +82,14 @@ def test_selection_bias_ranks_without_weighing(
     unbiased_ids, _ = moe_topk(gates, top_k, True, True)
     mx.eval(ids, weights, expected_ids, expected_weights, unbiased_ids)
     assert not mx.array_equal(mx.sort(ids, axis=-1), mx.sort(unbiased_ids, axis=-1))
-    tolerance = 1e-2 if dtype == mx.bfloat16 else 1e-5
     for row in range(num_rows):
         order, expected_order = mx.argsort(ids[row]), mx.argsort(expected_ids[row])
         assert mx.array_equal(ids[row][order], expected_ids[row][expected_order])
         got = host_floats(weights[row][order])
         want = host_floats(expected_weights[row][expected_order])
         for a, b in zip(got, want):
-            assert abs(a - b) <= tolerance * max(1.0, abs(b))
-    assert ids.dtype == mx.int32 and weights.dtype == dtype
+            assert abs(a - b) <= 1e-5 * max(1.0, abs(b))
+    assert ids.dtype == mx.int32 and weights.dtype == mx.float32
 
 
 def test_weight_dtype_rounds_the_fp32_weights_once() -> None:

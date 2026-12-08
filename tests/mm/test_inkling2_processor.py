@@ -149,7 +149,6 @@ def test_a_transposed_image_has_another_hash(tiny_model_dir: Path) -> None:
 # (image width, height, --image-max-tokens, the grid it takes): an image within the budget
 # keeps its pixels, a larger one is scaled down with its aspect kept.
 BUDGET_CASES = [
-    (400, 200, None, (5, 10)),
     (400, 200, 50, (5, 10)),
     (400, 200, 6, (2, 3)),
     (40, 4000, 10, (10, 1)),

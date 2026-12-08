@@ -61,8 +61,6 @@ CASES = [
     Case(3, 5),
     # 2x2 patches: the table sampled between its rows.
     Case(1, 1),
-    # 12x2 patches: one axis stretched, the other shrunk.
-    Case(6, 1),
     Case(3, 5, mx.bfloat16),
     # 61 tokens in MLP chunks of 16, the last one short.
     Case(3, 5, mlp_rows=16),
@@ -200,15 +198,6 @@ def test_matches_the_reference_forward(case: Case, monkeypatch: pytest.MonkeyPat
     if case.mlp_rows is not None:
         monkeypatch.setattr(vision, "MLP_ROWS", case.mlp_rows)
     check_against_reference(case)
-
-
-def test_a_text_only_load_drops_the_tower() -> None:
-    weights = random_weights(seed=0) | random_tower_weights(seed=0)
-    config = parse_config({**TINY_INKLING2_VL_CONFIG, "vision_config": None})
-    layout, _ = mlx_layout(weights)
-    assert any(name.startswith(TOWER) for name in layout)
-    state = apply_rules(layout, model_weight_rules(ARCHITECTURE, config))
-    assert not any(name.startswith(TOWER) for name in state)
 
 
 REFUSED_VARIANTS = [

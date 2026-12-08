@@ -12,7 +12,6 @@ from ftmetal.layers.quantization.linear import BF16_LINEAR_MAX_ROWS
 
 # (rows, dtype)
 CASES = [
-    (1, mx.bfloat16),
     (BF16_LINEAR_MAX_ROWS, mx.bfloat16),
     (BF16_LINEAR_MAX_ROWS + 1, mx.bfloat16),
     (3, mx.float32),

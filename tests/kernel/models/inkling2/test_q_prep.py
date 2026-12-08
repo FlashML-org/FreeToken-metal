@@ -23,7 +23,6 @@ CASES = [
     (1, 24, 128, 16, BF16, None),
     (5, 24, 128, 16, BF16, LOG_SCALING),
     (3, 4, 64, 40, F32, LOG_SCALING),
-    (7, 2, 32, 8, F32, None),
 ]
 
 

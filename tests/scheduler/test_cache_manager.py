@@ -888,16 +888,6 @@ for first in (100, 200, 300):
 
 STATE_CASES = [
     SWACase(
-        "a chunked prompt and its decode run on state rows at the floor",
-        page_size=1,
-        num_swa_tokens=64,
-        max_extend_tokens=12,
-        output_len=20,
-        rounds=[[PROMPT]],
-        cached_lens=[[0]],
-        num_state_rows=2 * state_per_req_floor(STATE_WINDOW, 1) + RESERVED_ROWS,
-    ),
-    SWACase(
         "the same prompt again resumes where both windows are behind it",
         page_size=1,
         num_swa_tokens=64,

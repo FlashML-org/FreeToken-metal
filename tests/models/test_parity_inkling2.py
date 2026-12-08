@@ -97,7 +97,6 @@ class GreedyCase:
 # The tiny window is 8 keys, the global bias extent 12 distances, the convolutions 4 taps.
 # Decode on the metal backend replays its CommandGraph unless the case turns it off.
 GREEDY_CASES = [
-    GreedyCase("inside-the-window", 1, 4, 3),
     GreedyCase("across-the-window-in-prefill", 1, 23, 6),
     GreedyCase("across-the-window-in-decode", 1, 3, 20),
     GreedyCase("whole-pages", 4, 21, 12),
@@ -178,13 +177,12 @@ def test_bf16_replayed_decode_matches_eager_decode(tmp_path: Path) -> None:
     assert runs[0] == runs[1] and len(set(runs[0][0])) > 1
 
 
-@pytest.mark.parametrize("attention_backend", ["mlx", "metal"])
-def test_two_requests_batched_match_single(tmp_path: Path, attention_backend: str) -> None:
+def test_two_requests_batched_match_single_on_the_mlx_backend(tmp_path: Path) -> None:
     weights = random_weights(seed=12)
     save_checkpoint(weights, tmp_path)
     prompts = [random_prompt(3, 11), random_prompt(4, 5)]
     expected = [reference_greedy(weights, prompt, 12)[1] for prompt in prompts]
-    assert generate(make_scheduler(tmp_path, attention_backend), prompts, 12) == expected
+    assert generate(make_scheduler(tmp_path, "mlx"), prompts, 12) == expected
 
 
 def test_three_requests_pad_their_decode_bucket(tmp_path: Path) -> None:

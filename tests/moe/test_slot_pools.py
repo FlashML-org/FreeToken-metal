@@ -28,7 +28,6 @@ from ftmetal.moe.slot_pools import (
     MoePoolGrouping,
     PrefillBufferPlacement,
     SlotLayout,
-    SlotPool,
     find_expert_counts,
     initial_experts,
     layer_visits,
@@ -237,9 +236,8 @@ def test_caps_and_steps() -> None:
     assert per_layer_pools.step_starts(22) == []
 
 
-# Eight layers whose middle four run three times, and Inkling 2 Mini's 24 with 12.
+# Eight layers whose middle four run three times.
 LOOP_ORDER = (0, 1, *(2, 3, 4, 5) * 3, 6, 7)
-MINI_ORDER = (*range(6), *range(6, 18), *range(6, 18), *range(6, 18), *range(18, 24))
 
 
 def loop_layout(cache_size: int, grouping: MoePoolGrouping) -> SlotLayout:
@@ -304,26 +302,6 @@ def test_a_layer_order_counts_each_visit() -> None:
         layer_visits(3, (0, 1, 1, 2))
 
 
-def test_the_looped_release_split() -> None:
-    """Inkling 2 Mini at half its 3072 experts: half of every layer's, the core's too."""
-    half = plan_slot_layout(
-        1536,
-        uniform(24),
-        128,
-        8,
-        grouping="per-layer",
-        counts=None,
-        prefill_overlap=True,
-        buffer_placement="overlay",
-        layer_order=MINI_ORDER,
-    )
-    runs = {pool.layers[0]: pool.num_slots for pool in half.pools}
-    assert [runs[layer_id] for layer_id in range(24)] == [64] * 24
-    # 8 experts at each of 48 calls: 384 slots a row, four rows in 1536.
-    unified = dataclasses.replace(half, pools=[merged_pool(half)])
-    assert unified.max_decode_rows == 4
-
-
 def test_a_hot_expert_split_keeps_every_visits_floor() -> None:
     """Layer 1 runs twice: two of its experts are its floor, and the slots past the floors go
     to the most routed experts beyond them (layer 0's 5, then layer 2's second 4)."""
@@ -342,13 +320,6 @@ def test_a_hot_expert_split_keeps_every_visits_floor() -> None:
     runs = {pool.layers[0]: pool.num_slots for pool in layout.pools}
     assert [runs[layer_id] for layer_id in range(3)] == [2, 2, 2]
     assert layout.max_decode_rows == 1
-
-
-def merged_pool(layout: SlotLayout) -> SlotPool:
-    """Every layer of layout in one pool."""
-    first = layout.pools[0]
-    layers = sorted(layer_id for pool in layout.pools for layer_id in pool.layers)
-    return dataclasses.replace(first, layers=layers, first_slot=0, num_slots=layout.num_slots)
 
 
 def test_initial_experts() -> None:

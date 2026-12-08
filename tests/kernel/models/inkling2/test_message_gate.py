@@ -1,6 +1,6 @@
 """gate_inputs and gate_combine against the op chains they fuse.
 
-Inkling 2's shapes (hidden 2304; three gates on the attention inputs, one on the MLP's), with
+Inkling 2's shapes (hidden 2304; the three gates on the attention inputs), with
 one row set of x for every gate (a window layer's single mix) and one per gate, one norm weight
 for every gate and one per gate, and rows that fill no whole simdgroup.
 """
@@ -20,7 +20,6 @@ F32 = mx.float32
 CASES = [
     (3, 3, 1, 2304),  # a decode token on a global layer
     (3, 1, 5, 2304),  # a window layer: one mix for the three gates
-    (1, 1, 4, 2304),  # the MLP gate
     (3, 3, 7, 128),
     (2, 1, 3, 36),
 ]

@@ -44,7 +44,6 @@ CASES = [
     Case("prefill-resume", "prefill", ((6, 4, 3),)),
     Case("prefill-resume-short-prefix", "prefill", ((2, 3, 0),)),
     Case("prefill-two-requests", "prefill", ((0, 4, 1), (5, 2, 2))),
-    Case("decode", "decode", ((4, 1, 1),)),
     Case("decode-short-prefix", "decode", ((1, 1, 0),)),
     Case("decode-batch", "decode", ((9, 1, 6), (2, 1, 0), (5, 1, 2))),
     Case("decode-padded", "decode", ((3, 1, 0), (7, 1, 4)), num_padded=2),

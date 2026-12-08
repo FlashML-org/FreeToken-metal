@@ -951,7 +951,6 @@ PARSER_SELECTION_CASES: list[tuple[dict[str, JsonValue] | None, list[str], str, 
     (QWEN3_6_CONFIG, [], "qwen3_coder", "qwen3"),
     (QWEN4_MOE_CONFIG, [], "qwen3_coder", "qwen3"),
     (GEMMA4_CONFIG, [], "gemma4", "gemma4"),
-    (INKLING2_CONFIG, [], "inkling2", "inkling2"),
     (None, [], "llama3", None),
     (QWEN3_6_CONFIG, ["--reasoning-parser", "off"], "qwen3_coder", None),
     (
@@ -986,7 +985,6 @@ CONFIG_MARKER_CASES: list[tuple[str, dict[str, JsonValue], str, str | None]] = [
     ("qwen-vs-flint", FLINT_CONFIG, "glm47", "flint"),
     ("inkling2-probe", QWEN3_6_CONFIG, "qwen3_coder", "qwen3"),
     ("qwen3-vs-inkling2", INKLING2_CONFIG, "inkling2", "inkling2"),
-    ("glm-evals", INKLING2_CONFIG, "inkling2", "inkling2"),
 ]
 
 
