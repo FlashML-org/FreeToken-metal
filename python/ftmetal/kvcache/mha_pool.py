@@ -92,13 +92,14 @@ class MHAKVCache(BaseKVCachePool):
     def kv_rows(self, layer_id: int, slots: mx.array) -> tuple[mx.array, mx.array]:
         """K and V at token slots [...], [..., num_kv_heads, head_dim] in the model's dtype."""
         dense = self.dense(layer_id)
-        if not self.is_quantized:
+        if self.is_quantized:
+            k, v = kv_read_int8(
+                self.k[dense], self.v[dense], self.kv_scale[dense], slots.reshape(-1), self._dtype
+            )
+            shape = (*slots.shape, *k.shape[1:])
+            return k.reshape(shape), v.reshape(shape)
+        else:
             return self.k[dense][slots], self.v[dense][slots]
-        k, v = kv_read_int8(
-            self.k[dense], self.v[dense], self.kv_scale[dense], slots.reshape(-1), self._dtype
-        )
-        shape = (*slots.shape, *k.shape[1:])
-        return k.reshape(shape), v.reshape(shape)
 
     def store_kv(self, k: mx.array, v: mx.array, out_loc: mx.array, layer_id: int) -> None:
         dense = self.dense(layer_id)
