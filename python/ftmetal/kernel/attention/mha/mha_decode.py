@@ -121,4 +121,4 @@ def flash_decode(
     )
 
 
-__all__ = ["flash_decode"]
+__all__ = ["MAX_PARTITIONS", "flash_decode"]
