@@ -40,6 +40,7 @@ mx::array flash_decode(
     int num_simdgroups,
     float scale,
     const std::optional<mx::array>& sinks,
+    const std::optional<mx::array>& kv_scale,
     mx::StreamOrDevice s) {
   if (q.ndim() != 3 || k_cache.ndim() != 3 || v_cache.ndim() != 3 || page_table.ndim() != 2 ||
       seq_lens.ndim() != 1) {
@@ -51,9 +52,7 @@ mx::array flash_decode(
   int head_dim = q.shape(2);
   int num_kv_heads = k_cache.shape(1);
   metal_type(q.dtype(), "mha_decode");
-  if (k_cache.dtype() != q.dtype() || v_cache.dtype() != q.dtype()) {
-    throw std::invalid_argument("ftmetal mha_decode: k/v cache must be in q's dtype");
-  }
+  check_kv_dtype(q, k_cache, v_cache, kv_scale, "mha_decode");
   if (k_cache.shape() != v_cache.shape() || k_cache.shape(2) != head_dim) {
     throw std::invalid_argument("ftmetal mha_decode: k/v cache shape mismatch");
   }
@@ -96,8 +95,12 @@ mx::array flash_decode(
       num_head_groups,
       num_simdgroups,
       scale,
-      sinks.has_value()};
+      sinks.has_value(),
+      kv_scale.has_value()};
   auto inputs = paged_attention_inputs(q, k_cache, v_cache, page_table, seq_lens, stream);
+  if (kv_scale) {
+    inputs.push_back(*kv_scale);
+  }
   if (sinks) {
     inputs.push_back(mx::contiguous(*sinks, false, stream));
   }
@@ -113,7 +116,7 @@ bool FlashDecode::is_equivalent(const mx::Primitive& other) const {
       o->config_.num_partitions == config_.num_partitions && o->config_.rule == config_.rule &&
       o->config_.num_head_groups == config_.num_head_groups &&
       o->config_.num_simdgroups == config_.num_simdgroups && o->config_.scale == config_.scale &&
-      o->config_.has_sinks == config_.has_sinks;
+      o->config_.has_sinks == config_.has_sinks && o->config_.has_kv_scale == config_.has_kv_scale;
 }
 
 void FlashDecode::eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) {
@@ -121,7 +124,7 @@ void FlashDecode::eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>
 }
 
 void FlashDecode::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) {
-  check_pools_row_contiguous(inputs, "mha_decode");
+  check_pools_row_contiguous(inputs, "mha_decode", config_.has_kv_scale);
   auto& out = outputs[0];
   out.set_data(mx::allocator::malloc(out.nbytes()));
   int batch = inputs[0].shape(0);
@@ -140,7 +143,7 @@ void FlashDecode::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx:
       std::to_string(c.num_head_groups) + "_" + std::to_string(c.num_simdgroups) + "_" +
       std::to_string(c.rule.partition_tokens) + "_" + std::to_string(c.rule.min_partition_tokens) +
       "_" + std::to_string(c.rule.max_partitions) + "_" + std::to_string(c.rule.min_threadgroups) +
-      (c.has_sinks ? "_sinks" : "");
+      (c.has_sinks ? "_sinks" : "") + (c.has_kv_scale ? "_int8" : "");
 
   auto s = stream();
   auto& d = mx::metal::device(s.device);
@@ -160,6 +163,7 @@ void FlashDecode::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx:
     replace_all(source, "{{MAX_PARTITIONS}}", std::to_string(c.rule.max_partitions));
     replace_all(source, "{{MIN_THREADGROUPS}}", std::to_string(c.rule.min_threadgroups));
     replace_all(source, "{{SINKS}}", c.has_sinks ? "1" : "0");
+    replace_all(source, "{{KV_INT8}}", c.has_kv_scale ? "1" : "0");
     return source;
   });
 
@@ -177,6 +181,9 @@ void FlashDecode::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx:
   encoder.set_output_array(part_ml, 6);
   encoder.set_bytes(max_pages, 7);
   encoder.set_bytes(scale_log2e, 8);
+  if (c.has_kv_scale) {
+    encoder.set_input_array(inputs[5], 9);
+  }
   encoder.dispatch_threadgroups(
       MTL::Size(c.num_partitions, c.num_kv_heads * c.num_head_groups, batch),
       MTL::Size(SIMD_WIDTH * c.num_simdgroups, 1, 1));
@@ -188,7 +195,7 @@ void FlashDecode::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx:
   encoder.set_output_array(out, 3);
   encoder.set_bytes(c.num_partitions, 4);
   if (c.has_sinks) {
-    encoder.set_input_array(inputs[5], 5);
+    encoder.set_input_array(inputs.back(), 5);
   }
   encoder.dispatch_threadgroups(
       MTL::Size(c.group, c.num_kv_heads, batch), MTL::Size(SIMD_WIDTH, 1, 1));

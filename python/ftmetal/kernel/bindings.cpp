@@ -84,6 +84,31 @@ NB_MODULE(_C, m) {
       "k_cache[out_loc[i]] = k[i] and v_cache[out_loc[i]] = v[i], in place; returns (k_cache, v_cache).");
 
   m.def(
+      "kv_write_int8",
+      &ftmetal::kv_write_int8,
+      "k_cache"_a,
+      "v_cache"_a,
+      "kv_scale"_a,
+      "k"_a,
+      "v"_a,
+      "out_loc"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      "kv_write into int8 caches with one fp32 scale per vector, in place; returns (k_cache, v_cache, kv_scale).");
+
+  m.def(
+      "kv_read_int8",
+      &ftmetal::kv_read_int8,
+      "k_cache"_a,
+      "v_cache"_a,
+      "kv_scale"_a,
+      "src_ids"_a,
+      "dtype"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      "Listed slots of int8 caches as (k, v) in dtype, codes times scales.");
+
+  m.def(
       "gdn_decode",
       &ftmetal::gdn_decode,
       "conv_pool"_a,
@@ -118,6 +143,7 @@ NB_MODULE(_C, m) {
       "num_simdgroups"_a,
       "scale"_a,
       "sinks"_a.none() = nb::none(),
+      "kv_scale"_a.none() = nb::none(),
       nb::kw_only(),
       "stream"_a = nb::none(),
       "Paged flash-decode of one query per request over its first seq_lens[b] keys; returns [B, Hq, D].");
@@ -142,6 +168,7 @@ NB_MODULE(_C, m) {
       "scale"_a,
       "block_ends"_a.none() = nb::none(),
       "sinks"_a.none() = nb::none(),
+      "kv_scale"_a.none() = nb::none(),
       nb::kw_only(),
       "stream"_a = nb::none(),
       "Paged causal flash-attention of each tile's queries over its request's keys; returns [T, Hq, D].");
@@ -167,6 +194,7 @@ NB_MODULE(_C, m) {
       "num_partitions"_a,
       "mpp"_a,
       "scale"_a,
+      "kv_scale"_a.none() = nb::none(),
       nb::kw_only(),
       "stream"_a = nb::none(),
       "flash_prefill over each tile's listed QSA blocks, masked per query by its block bits; returns [T, Hq, D].");

@@ -80,21 +80,23 @@ def flash_decode(
     page_size: int,
     scale: float,
     sinks: mx.array | None = None,
+    kv_scale: mx.array | None = None,
 ) -> mx.array:
     """Attention of one query per request over its first seq_lens[b] paged keys.
 
     q [B, Hq, D]; k_cache / v_cache [num_pages * page_size, Hkv, D] in q's dtype;
     page_table [B, max_pages] int32 page ids; seq_lens [B] int32, each >= 1.
     max_seqlen_k bounds seq_lens and only sizes the partitioning. sinks [Hq] in q's dtype, when
-    given, add each query head's learned logit to the softmax's denominator, unscaled. Returns
-    [B, Hq, D].
+    given, add each query head's learned logit to the softmax's denominator, unscaled. With
+    kv_scale [num_pages * page_size, Hkv, 2] fp32 the caches are int8 codes, a K or V vector
+    being its codes times its own scale (kv_write_int8). Returns [B, Hq, D].
     """
     batch_size, num_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
     assert num_heads % num_kv_heads == 0
     assert head_dim % (2 * SIMD_WIDTH) == 0, "each lane needs at least a 2-wide vector"
     assert page_size & (page_size - 1) == 0, "page size must be a power of two"
-    assert k_cache.dtype == v_cache.dtype == q.dtype
+    assert k_cache.dtype == v_cache.dtype == (q.dtype if kv_scale is None else mx.int8)
     assert page_table.dtype == seq_lens.dtype == mx.int32
     num_head_groups, num_simdgroups = decode_plan(num_heads, num_kv_heads, head_dim, q.dtype)
     num_partitions = max(1, min(MAX_PARTITIONS, -(-max_seqlen_k // PARTITION_TOKENS)))
@@ -118,6 +120,7 @@ def flash_decode(
         num_simdgroups,
         scale,
         sinks,
+        kv_scale,
     )
 
 

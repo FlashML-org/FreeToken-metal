@@ -46,6 +46,15 @@ def zero_rows_ref(pool: mx.array, ids: mx.array) -> mx.array:
     return out
 
 
+def kv_quantize_ref(x: mx.array) -> tuple[mx.array, mx.array]:
+    """kv_write_int8's storage of vectors x [..., D]: int8 codes round(x / scale) and the fp32
+    scales [..., 1] = max |x| / 127, both zero for a zero vector."""
+    x = x.astype(mx.float32)
+    peak = mx.abs(x).max(axis=-1, keepdims=True)
+    inverse_scale = mx.where(peak > 0, 127 / peak, 0)
+    return mx.round(x * inverse_scale).astype(mx.int8), peak / 127
+
+
 def gdn_decode_step_ref(
     conv_pool: mx.array,
     state_pool: mx.array,
@@ -292,6 +301,7 @@ __all__ = [
     "gdn_decode_step_ref",
     "gdn_prefill_inputs_ref",
     "hc_mix_ref",
+    "kv_quantize_ref",
     "moe_align_ref",
     "moe_combine_ref",
     "moe_topk_ref",

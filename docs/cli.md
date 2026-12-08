@@ -19,6 +19,7 @@ Every command takes `--help` for its full options.
 | `--api-key` | off | Require this key on every request |
 | `--max-running-requests` | 1 | Requests served at once |
 | `--num-token` | what memory holds | KV cache capacity in tokens |
+| `--kv-cache-dtype` | auto | `auto` is the model's dtype, `bf16`; `int8` stores the KV cache in 8 bits: about half the memory per token |
 | `--memory-ratio` | automatic | Fraction of GPU memory to use |
 | `--moe-strategy` | auto | `fused` keeps experts in memory, `offload` reads them from the SSD |
 

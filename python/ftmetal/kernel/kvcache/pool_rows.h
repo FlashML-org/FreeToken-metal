@@ -1,5 +1,5 @@
 // In-place row writes into preallocated pools (KV pages, GDN state slots,
-// the token pool). Every op returns the pool array itself: the output aliases
+// the token pool). Every write returns the pool array itself: the output aliases
 // the input buffer, so MLX orders readers after the write while the pool is
 // never copied. Callers rebind, pool = op(pool, ...). Pools are taken as they are,
 // never through mx::contiguous: it copies an input whose buffer is more than 16 KiB
@@ -46,7 +46,29 @@ std::vector<mx::array> kv_write(
     const mx::array& out_loc,
     mx::StreamOrDevice s = {});
 
-enum class RowsKind { Scatter, Copy, Zero, KVWrite };
+// kv_write into int8 pools: every [D] vector of k and v is stored as codes round(x / scale)
+// with its own scale = max |x| / 127, the (K, V) scales in kv_scale [slots, Hkv, 2] fp32. D is
+// a multiple of 32. Returns (k_cache, v_cache, kv_scale).
+std::vector<mx::array> kv_write_int8(
+    const mx::array& k_cache,
+    const mx::array& v_cache,
+    const mx::array& kv_scale,
+    const mx::array& k,
+    const mx::array& v,
+    const mx::array& out_loc,
+    mx::StreamOrDevice s = {});
+
+// Its inverse over listed slots: (k, v) [len(src_ids), Hkv, D] in dtype, each vector its codes
+// times its scale.
+std::vector<mx::array> kv_read_int8(
+    const mx::array& k_cache,
+    const mx::array& v_cache,
+    const mx::array& kv_scale,
+    const mx::array& src_ids,
+    mx::Dtype dtype,
+    mx::StreamOrDevice s = {});
+
+enum class RowsKind { Scatter, Copy, Zero, KVWrite, KVWriteInt8, KVReadInt8 };
 
 class PoolRows : public mx::Primitive {
  public:
@@ -65,6 +87,8 @@ class PoolRows : public mx::Primitive {
       const mx::array* rows,
       const mx::array* src_ids,
       const mx::array& dst_ids);
+  void encode_kv_write_int8(const std::vector<mx::array>& inputs, std::vector<mx::array>& pools);
+  void encode_kv_read_int8(const std::vector<mx::array>& inputs, std::vector<mx::array>& rows);
 
   RowsKind kind_;
 };
