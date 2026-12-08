@@ -184,6 +184,7 @@ def flash_prefill(
     block_ends: mx.array | None = None,
     sinks: mx.array | None = None,
     rel_bias: mx.array | None = None,
+    kv_scale: mx.array | None = None,
 ) -> mx.array:
     """Causal attention of each request's queries over its paged keys.
 
@@ -196,8 +197,10 @@ def flash_prefill(
     count; 0 for text), the window still applying. sinks [Hq] in q's dtype, when given, add each
     query head's learned logit to the softmax's denominator, unscaled; [T, Hq] gives each query
     its own. rel_bias [T, Hq, extent] fp32, when given, adds rel_bias[t, h, d] to query t's
-    logit of the key d positions before it, unscaled, for d < extent. mma picks the GEMMs
-    (default_mma when None). Returns [T, Hq, D].
+    logit of the key d positions before it, unscaled, for d < extent. With kv_scale
+    [num_pages * page_size, Hkv, 2] fp32 the caches are int8 codes, a K or V vector being its
+    codes times its own scale (kv_write_int8). mma picks the GEMMs (default_mma when None).
+    Returns [T, Hq, D].
     """
     num_heads, head_dim = q.shape[1:]
     num_kv_heads = k_cache.shape[1]
@@ -225,6 +228,7 @@ def flash_prefill(
         block_ends,
         sinks,
         rel_bias,
+        kv_scale,
     )
 
 
@@ -267,6 +271,7 @@ def flash_prefill_qsa(
     block_size: int,
     scale: float,
     mma: MhaPrefillMma | None = None,
+    kv_scale: mx.array | None = None,
 ) -> mx.array:
     """Block-sparse attention of one request's queries over its paged keys.
 
@@ -276,7 +281,7 @@ def flash_prefill_qsa(
     Query i attends the keys of the block_size-key QSA blocks visible[i] marks (bool
     [Q, num_blocks], num_blocks covering its own block) up to its own position. A tile of
     QSA_THREADGROUP_ROWS // G queries streams its queries' blocks' union once. mma picks
-    the GEMMs (default_mma when None). Returns [Q, Hq, D].
+    the GEMMs (default_mma when None); kv_scale as in flash_prefill. Returns [Q, Hq, D].
     """
     num_heads, head_dim = q.shape[1:]
     num_kv_heads = k_cache.shape[1]
@@ -307,6 +312,7 @@ def flash_prefill_qsa(
         1,
         mma == "mpp",
         scale,
+        kv_scale,
     )
 
 

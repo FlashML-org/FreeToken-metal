@@ -83,6 +83,7 @@ class FullAttnMetalBackend(FullAttnBackend):
                 self.scale,
                 sinks,
                 rel_bias,
+                self.kvcache.kv_scale_cache(layer_id),
             )
         else:
             assert isinstance(metadata, MetalAttnMetadata) and metadata.prefill_tiles is not None
@@ -98,6 +99,7 @@ class FullAttnMetalBackend(FullAttnBackend):
                 block_ends=metadata.block_ends,
                 sinks=sinks,
                 rel_bias=rel_bias,
+                kv_scale=self.kvcache.kv_scale_cache(layer_id),
             )
 
 

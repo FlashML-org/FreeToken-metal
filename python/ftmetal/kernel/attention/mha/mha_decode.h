@@ -24,7 +24,9 @@ void init_mha_decode_library(const std::string& source);
 // given, are each query head's learned logit in the softmax's denominator, unscaled; [B, Hq]
 // gives each request its own. rel_bias [B, Hq, extent] fp32, when given, adds
 // rel_bias[b, h, d] to the logit of the key d = seq_lens[b] - 1 - t tokens before the query,
-// unscaled, for d < extent. Returns [B, Hq, D].
+// unscaled, for d < extent. With kv_scale [num_pages * page_size, Hkv, 2] fp32 the caches are
+// int8 codes, a K or V vector being its codes times its own scale, kv_scale's (K, V) pair.
+// Returns [B, Hq, D].
 mx::array flash_decode(
     const mx::array& q,
     const mx::array& k_cache,
@@ -42,6 +44,7 @@ mx::array flash_decode(
     float scale,
     const std::optional<mx::array>& sinks = std::nullopt,
     const std::optional<mx::array>& rel_bias = std::nullopt,
+    const std::optional<mx::array>& kv_scale = std::nullopt,
     mx::StreamOrDevice s = {});
 
 // The caller's partition count for a max_seqlen_k; the kernels apply it on the GPU to
@@ -68,6 +71,7 @@ struct FlashDecodeConfig {
   // 0 none, 1 one row [Hq], 2 a row per request [B, Hq].
   int sinks_mode;
   bool has_rel_bias;
+  bool has_kv_scale;
 };
 
 class FlashDecode : public mx::Primitive {

@@ -5,7 +5,7 @@ family's thinking segments) and answers 70. Token-level agreement with other eng
 bar; the bar is that the model still solves the problem.
 
     uv run python tools/aime0_check.py /path/to/Qwen3.6-35B-A3B-MLX \
-        [--seeds 1,2] [--max-tokens 32768] [--moe-cache-rate 0.5]
+        [--seeds 1,2] [--max-tokens 32768] [--moe-cache-rate 0.5] [--kv-cache-dtype int8]
 
 --moe-cache-rate serves the routed experts from an offload cache of that share of them.
 """
@@ -17,11 +17,12 @@ import re
 import sys
 import time
 from pathlib import Path
+from typing import get_args
 
 import mlx.core as mx
 
 from ftmetal.core import SamplingParams
-from ftmetal.engine.config import EngineConfig
+from ftmetal.engine.config import EngineConfig, KVCacheDtypeChoice
 from ftmetal.message.tokenizer import TokenizeMsg
 from ftmetal.scheduler.scheduler import Scheduler
 from ftmetal.server.args import infer_reasoning_parser
@@ -54,6 +55,7 @@ def main() -> int:
     parser.add_argument("--seeds", default="1,2")
     parser.add_argument("--max-tokens", type=int, default=32768)
     parser.add_argument("--moe-cache-rate", type=float, default=None)
+    parser.add_argument("--kv-cache-dtype", choices=get_args(KVCacheDtypeChoice), default="auto")
     args = parser.parse_args()
     seeds = [int(s) for s in args.seeds.split(",")]
     path = Path(args.model_path)
@@ -82,6 +84,7 @@ def main() -> int:
         max_seq_len_override=len(prompt.input_ids) + args.max_tokens + 64,
         moe_strategy="auto" if args.moe_cache_rate is None else "offload",
         moe_cache_rate=args.moe_cache_rate,
+        kv_cache_dtype=args.kv_cache_dtype,
     )
     sched = Scheduler(config, load_eos_token_ids(str(path), tokenize_manager.tokenizer))
     for uid, _ in enumerate(seeds):

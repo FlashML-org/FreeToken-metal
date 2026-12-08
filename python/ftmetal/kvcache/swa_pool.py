@@ -99,7 +99,12 @@ def swa_radix_num_tokens(
 
 class SWAKVCache(MHAKVCache):
     def __init__(
-        self, spec: KVCacheGroupSpec, num_swa_tokens: int, num_full_tokens: int, dtype: mx.Dtype
+        self,
+        spec: KVCacheGroupSpec,
+        num_swa_tokens: int,
+        num_full_tokens: int,
+        dtype: mx.Dtype,
+        kv_dtype: mx.Dtype | None = None,
     ) -> None:
         """num_full_tokens: the FULL pool's token slots, dummy page included."""
         assert spec.sliding_window is not None, "the window pool needs a sliding window"
@@ -112,6 +117,7 @@ class SWAKVCache(MHAKVCache):
             page_size=1,
             dtype=dtype,
             layer_ids=spec.layer_ids,
+            kv_dtype=kv_dtype,
         )
         self.sliding_window = spec.sliding_window
         self.full_to_swa = np.full(num_full_tokens, SENTINEL_SLOT, dtype=np.int32)
@@ -137,13 +143,16 @@ class SWAKVCache(MHAKVCache):
 
     @classmethod
     def kv_cost(cls, spec: KVCacheGroupSpec, config: PoolConfig) -> PoolCost:
-        return PoolCost(0, cls.window_slots(spec, config) * spec.token_bytes(config.dtype))
+        token_bytes = spec.token_bytes(config.dtype, config.kv_dtype)
+        return PoolCost(0, cls.window_slots(spec, config) * token_bytes)
 
     @classmethod
     def from_spec(cls, spec: KVCacheGroupSpec, config: PoolConfig, num_pages: int) -> Self:
         # + 1: the FULL pool's dummy page, whose slots stay on the sentinel.
         num_full_tokens = (num_pages + 1) * config.page_size
-        return cls(spec, cls.window_slots(spec, config), num_full_tokens, config.dtype)
+        return cls(
+            spec, cls.window_slots(spec, config), num_full_tokens, config.dtype, config.kv_dtype
+        )
 
     def translate(self, full_slots: np.ndarray) -> np.ndarray:
         """Full-pool token slots -> window slots (the sentinel where none is live)."""

@@ -51,6 +51,7 @@ mx::array make_flash_prefill(
     const std::vector<mx::array>& qsa_lists,
     const std::optional<mx::array>& sinks,
     const std::optional<mx::array>& rel_bias,
+    const std::optional<mx::array>& kv_scale,
     mx::StreamOrDevice s) {
   if (q.ndim() != 3 || k_cache.ndim() != 3 || v_cache.ndim() != 3 || page_table.ndim() != 2 ||
       tiles.ndim() != 2 || tiles.shape(1) != 4) {
@@ -62,9 +63,7 @@ mx::array make_flash_prefill(
   int head_dim = q.shape(2);
   int num_kv_heads = k_cache.shape(1);
   metal_type(q.dtype(), "mha_prefill");
-  if (k_cache.dtype() != q.dtype() || v_cache.dtype() != q.dtype()) {
-    throw std::invalid_argument("ftmetal mha_prefill: k/v cache must be in q's dtype");
-  }
+  check_kv_dtype(q, k_cache, v_cache, kv_scale, "mha_prefill");
   if (k_cache.shape() != v_cache.shape() || k_cache.shape(2) != head_dim) {
     throw std::invalid_argument("ftmetal mha_prefill: k/v cache shape mismatch");
   }
@@ -147,8 +146,12 @@ mx::array make_flash_prefill(
       block_ends.has_value(),
       qsa_block_size,
       sinks_mode,
-      rel_bias.has_value()};
+      rel_bias.has_value(),
+      kv_scale.has_value()};
   auto inputs = paged_attention_inputs(q, k_cache, v_cache, page_table, tiles, stream);
+  if (kv_scale) {
+    inputs.push_back(*kv_scale);
+  }
   if (block_ends) {
     inputs.push_back(mx::contiguous(*block_ends, false, stream));
   }
@@ -186,6 +189,7 @@ mx::array flash_prefill(
     const std::optional<mx::array>& block_ends,
     const std::optional<mx::array>& sinks,
     const std::optional<mx::array>& rel_bias,
+    const std::optional<mx::array>& kv_scale,
     mx::StreamOrDevice s) {
   return make_flash_prefill(
       q,
@@ -208,6 +212,7 @@ mx::array flash_prefill(
       {},
       sinks,
       rel_bias,
+      kv_scale,
       s);
 }
 
@@ -230,6 +235,7 @@ mx::array flash_prefill_qsa(
     int num_partitions,
     bool mpp,
     float scale,
+    const std::optional<mx::array>& kv_scale,
     mx::StreamOrDevice s) {
   if (qsa_block_size < 1 || qsa_blocks.ndim() != 2 || qsa_blocks.shape(0) != tiles.shape(0) ||
       qsa_counts.ndim() != 1 || qsa_counts.shape(0) != tiles.shape(0) || qsa_bits.ndim() != 2 ||
@@ -260,6 +266,7 @@ mx::array flash_prefill_qsa(
       {qsa_blocks, qsa_counts, qsa_bits},
       std::nullopt,
       std::nullopt,
+      kv_scale,
       s);
 }
 
@@ -273,7 +280,7 @@ void FlashPrefill::eval_cpu(const std::vector<mx::array>&, std::vector<mx::array
 }
 
 void FlashPrefill::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) {
-  check_pools_row_contiguous(inputs, "mha_prefill");
+  check_pools_row_contiguous(inputs, "mha_prefill", config_.has_kv_scale);
   const auto& q = inputs[0];
   auto& out = outputs[0];
   // A threadgroup reads only its own tile's query rows, all before it writes them.
@@ -294,7 +301,7 @@ void FlashPrefill::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx
       std::to_string(c.head_split) + "_" + std::to_string(c.block_k) + "_" +
       std::to_string(c.kv_shared) + "_" + std::to_string(c.num_passes) + "_" +
       std::to_string(c.sliding_window) + (c.mpp ? "_mpp" : "_simdgroup") +
-      (c.has_block_ends ? "_blocks" : "") +
+      (c.has_block_ends ? "_blocks" : "") + (c.has_kv_scale ? "_int8" : "") +
       (c.qsa_block_size > 0 ? "_qsa" + std::to_string(c.qsa_block_size) : "") +
       (c.sinks_mode > 0 ? "_sinks" + std::to_string(c.sinks_mode) : "") +
       (c.has_rel_bias ? "_relbias" : "");
@@ -319,6 +326,7 @@ void FlashPrefill::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx
     replace_all(source, "{{QSA}}", std::to_string(c.qsa_block_size));
     replace_all(source, "{{SINKS}}", std::to_string(c.sinks_mode));
     replace_all(source, "{{REL_BIAS}}", c.has_rel_bias ? "1" : "0");
+    replace_all(source, "{{KV_INT8}}", c.has_kv_scale ? "1" : "0");
     return source;
   });
 
@@ -327,16 +335,21 @@ void FlashPrefill::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx
   float scale_log2e = c.scale * static_cast<float>(M_LOG2E);
   int rows = FRAGMENT_SIZE * c.num_row_groups;
   MTL::Size tile_group(SIMD_WIDTH * c.num_row_groups * c.head_split, 1, 1);
-  // The inputs past the shared five: the block ends, or the QSA lists and their widths.
+  // The inputs past the shared five: the scales of int8 pools, then the block ends or the QSA
+  // lists and their widths.
+  int first_mask = c.has_kv_scale ? 6 : 5;
   auto set_mask_inputs = [&]() {
+    if (c.has_kv_scale) {
+      encoder.set_input_array(inputs[5], 18);
+    }
     if (c.has_block_ends) {
-      encoder.set_input_array(inputs[5], 9);
+      encoder.set_input_array(inputs[first_mask], 9);
     } else if (c.qsa_block_size > 0) {
-      encoder.set_input_array(inputs[5], 10);
-      encoder.set_input_array(inputs[6], 11);
-      encoder.set_input_array(inputs[7], 12);
-      encoder.set_bytes(static_cast<int>(inputs[5].shape(1)), 13);
-      encoder.set_bytes(static_cast<int>(inputs[7].shape(1)), 14);
+      encoder.set_input_array(inputs[first_mask], 10);
+      encoder.set_input_array(inputs[first_mask + 1], 11);
+      encoder.set_input_array(inputs[first_mask + 2], 12);
+      encoder.set_bytes(static_cast<int>(inputs[first_mask].shape(1)), 13);
+      encoder.set_bytes(static_cast<int>(inputs[first_mask + 2].shape(1)), 14);
     }
     if (c.has_rel_bias) {
       // The last input, after the sinks.

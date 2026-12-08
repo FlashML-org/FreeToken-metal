@@ -6,6 +6,8 @@ padded [size, max_seqlen_k] window and masks the tail; prefill runs one SDPA per
 request over its cached prefix plus the fresh keys, causal or, for a window row (which
 starts at its oldest visible key), banded to the window, and with block ends also open to
 each image span's later keys. A step with a bias by distance runs attention/full/rel_bias.py.
+Over a quantized pool the fresh keys are read back from it too, rounded as the Metal kernels
+read them.
 """
 
 from __future__ import annotations
@@ -35,16 +37,14 @@ class FullAttnMLXBackend(FullAttnBackend):
         sinks: mx.array | None = None,
         rel_bias: mx.array | None = None,
     ) -> mx.array:
-        k_cache = self.kvcache.k_cache(layer_id)
-        v_cache = self.kvcache.v_cache(layer_id)
         num_tokens, num_heads, head_dim = q.shape
         if rel_bias is not None:
             return attend_rel_bias(
                 q,
                 rel_bias,
                 sinks,
-                k_cache,
-                v_cache,
+                self.kvcache,
+                layer_id,
                 metadata,
                 self.table_page_size,
                 self.scale,
@@ -60,10 +60,14 @@ class FullAttnMLXBackend(FullAttnBackend):
                 window = slots.shape[1]
                 in_range = mx.arange(window, dtype=mx.int32)[None, :] < metadata.seq_lens[:, None]
                 mask = in_range[:, None, None, :]
-            keys = k_cache[slots].transpose(0, 2, 1, 3)
-            values = v_cache[slots].transpose(0, 2, 1, 3)
+            keys, values = self.kvcache.kv_rows(layer_id, slots)
             out = mx.fast.scaled_dot_product_attention(
-                q[:, :, None, :], keys, values, scale=self.scale, mask=mask, sinks=sinks
+                q[:, :, None, :],
+                keys.transpose(0, 2, 1, 3),
+                values.transpose(0, 2, 1, 3),
+                scale=self.scale,
+                mask=mask,
+                sinks=sinks,
             )
             return out.reshape(num_tokens, num_heads, head_dim)
         outputs = []
@@ -72,10 +76,14 @@ class FullAttnMLXBackend(FullAttnBackend):
             cached_len = metadata.cached_lens_host[i]
             fresh_k = k[start : start + extend_len]
             fresh_v = v[start : start + extend_len]
-            if cached_len > 0:
+            if self.kvcache.is_quantized:
+                row_slots = self.token_slots(metadata)[i, : cached_len + extend_len]
+                keys, values = self.kvcache.kv_rows(layer_id, row_slots)
+            elif cached_len > 0:
                 prefix = self.token_slots(metadata)[i, :cached_len]
-                keys = mx.concatenate([k_cache[prefix], fresh_k])
-                values = mx.concatenate([v_cache[prefix], fresh_v])
+                cached_k, cached_v = self.kvcache.kv_rows(layer_id, prefix)
+                keys = mx.concatenate([cached_k, fresh_k])
+                values = mx.concatenate([cached_v, fresh_v])
             else:
                 keys, values = fresh_k, fresh_v
             block_ends = metadata.block_ends
