@@ -6,7 +6,8 @@ padded [size, max_seqlen_k] window and masks the tail; prefill runs one SDPA per
 request over its cached prefix plus the fresh keys, causal or, for a window row (which
 starts at its oldest visible key), banded to the window, and with block ends also open to
 each image span's later keys. Over a quantized pool the fresh keys are read back from it
-too, rounded as the Metal kernels read them.
+too, so both backends attend the stored codes; the rows come back as codes times scales
+rounded to the model's dtype, a product the Metal kernels keep in fp32.
 """
 
 from __future__ import annotations

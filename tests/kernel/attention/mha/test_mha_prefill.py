@@ -257,8 +257,6 @@ def test_matches_sdpa(case: Case, mma: MhaPrefillMma) -> None:
     ends = None if block_ends is None else mx.array(block_ends, dtype=mx.int32)
     sinks = SINK_SCALE * mx.random.normal((num_heads,)) if case.has_sinks else None
     sinks = None if sinks is None else sinks.astype(case.dtype)
-    kv_scale = None
-    keys, values = k_cache, v_cache
     if case.kv_int8:
         # Int8 codes and their (K, V) scales [slots, Hkv, 2]; an unread row keeps nonzero
         # codes at a NaN scale.
@@ -267,6 +265,9 @@ def test_matches_sdpa(case: Case, mma: MhaPrefillMma) -> None:
         v_cache, v_scale = kv_quantize_ref(mx.where(is_unread, 1.0, v_cache))
         kv_scale = mx.where(is_unread, mx.nan, mx.concatenate([k_scale, v_scale], axis=-1))
         keys, values = k_cache * kv_scale[..., 0:1], v_cache * kv_scale[..., 1:2]
+    else:
+        kv_scale = None
+        keys, values = k_cache, v_cache
     out = flash_prefill(
         q, k_cache, v_cache, table, tiles, case.page_size, scale, window, mma, ends, sinks, kv_scale
     )
