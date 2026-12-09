@@ -73,7 +73,7 @@ class PrefillCall:
         self.prefix = mx.array(self.slots[: self.cached_len])
         self.k = self.k_cache[fresh]
         self.v = self.v_cache[fresh]
-        self.kv_scale: mx.array | None = None
+        self.kv_scale: mx.array | None
         if shape.kv_int8:
             self.k_cache, self.v_cache, self.kv_scale = kv_write_int8(
                 mx.zeros(kv_shape, dtype=mx.int8),
@@ -83,6 +83,8 @@ class PrefillCall:
                 self.v_cache,
                 mx.arange(seq_len, dtype=mx.int32),
             )
+        else:
+            self.kv_scale = None
         self.mask: mx.array | str = "causal"
         if window is not None:
             positions = mx.arange(self.cached_len, len(self.slots))[:, None]

@@ -207,7 +207,7 @@ std::vector<mx::array> kv_read_int8(
   return mx::array::make_arrays(
       {shape, shape},
       {dtype, dtype},
-      std::make_shared<PoolRows>(stream, RowsKind::KVReadInt8),
+      std::make_shared<PoolRows>(stream, RowsKind::KVReadInt8, dtype),
       {k_cache, v_cache, kv_scale, mx::contiguous(src_ids, false, stream)});
 }
 
@@ -231,7 +231,7 @@ const char* PoolRows::name() const {
 
 bool PoolRows::is_equivalent(const mx::Primitive& other) const {
   auto* rows = dynamic_cast<const PoolRows*>(&other);
-  return rows != nullptr && rows->kind_ == kind_;
+  return rows != nullptr && rows->kind_ == kind_ && rows->rows_dtype_ == rows_dtype_;
 }
 
 void PoolRows::eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) {

@@ -79,7 +79,6 @@ def main() -> int:
     k_cache = mx.random.normal(kv_shape).astype(mx.bfloat16)
     v_cache = mx.random.normal(kv_shape).astype(mx.bfloat16)
     q = mx.random.normal((args.batch_size, args.num_heads, args.head_dim)).astype(mx.bfloat16)
-    kv_scale = None
     if args.kv_cache_dtype == "int8":
         k_cache, v_cache, kv_scale = kv_write_int8(
             mx.zeros(kv_shape, dtype=mx.int8),
@@ -89,6 +88,8 @@ def main() -> int:
             v_cache,
             mx.arange(num_slots, dtype=mx.int32),
         )
+    else:
+        kv_scale = None
     mx.eval(k_cache, v_cache, q)
     starts = np.arange(args.batch_size, dtype=np.int32)[:, None] * max(lengths)
     print(f"batch size {args.batch_size}; microseconds per call", flush=True)

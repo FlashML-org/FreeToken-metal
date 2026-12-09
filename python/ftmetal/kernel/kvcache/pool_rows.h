@@ -72,7 +72,9 @@ enum class RowsKind { Scatter, Copy, Zero, KVWrite, KVWriteInt8, KVReadInt8 };
 
 class PoolRows : public mx::Primitive {
  public:
-  PoolRows(mx::Stream stream, RowsKind kind) : mx::Primitive(stream), kind_(kind) {}
+  // rows_dtype: what KVReadInt8 returns its rows in, the one output dtype no input carries.
+  PoolRows(mx::Stream stream, RowsKind kind, mx::Dtype rows_dtype = mx::float32)
+      : mx::Primitive(stream), kind_(kind), rows_dtype_(rows_dtype) {}
 
   void eval_cpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override;
   void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override;
@@ -91,6 +93,7 @@ class PoolRows : public mx::Primitive {
   void encode_kv_read_int8(const std::vector<mx::array>& inputs, std::vector<mx::array>& rows);
 
   RowsKind kind_;
+  mx::Dtype rows_dtype_;
 };
 
 } // namespace ftmetal

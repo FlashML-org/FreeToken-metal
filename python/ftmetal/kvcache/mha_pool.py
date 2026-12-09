@@ -40,6 +40,9 @@ class MHAKVCache(BaseKVCachePool):
         self.kv_dtype = dtype if kv_dtype is None else kv_dtype
         assert self.kv_dtype in (dtype, mx.int8), "K/V are stored in the model's dtype or int8"
         self.is_quantized = self.kv_dtype == mx.int8
+        assert not self.is_quantized or head_dim % 32 == 0, (
+            "int8 K/V needs a head dim that is a multiple of 32"
+        )
         self.num_pages = num_pages
         self.page_size = page_size
         self.num_tokens = num_pages * page_size
