@@ -20,6 +20,7 @@ import pytest
 from ftmetal.core import SamplingParams
 from ftmetal.engine.config import EngineConfig
 from ftmetal.models.qwen4_exp.model import MAX_PLE_ROWS, Qwen4ExpForCausalLM
+from ftmetal.models.qwen4_exp.ple import NGramTable
 from ftmetal.scheduler.scheduler import Scheduler
 from tiny_qwen4_model import (
     EOS_TOKEN_ID,
@@ -240,6 +241,52 @@ def test_table_scale_multiplies_the_rows(
     assert (reference_greedy(unscaled, prompt, STEPS)[1] == expected) == (scale == 1.0)
     scheduler = make_scheduler(tmp_path, 4, "metal")
     assert greedy(scheduler, prompt) == expected
+
+
+def test_prefill_chunks_read_the_next_chunks_rows_ahead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each prefill chunk but the last has the table read the rows the next one looks up: the
+    n-grams across the chunk boundary and after an eos among them."""
+    weights = random_weights(seed=15)
+    save_checkpoint(weights, tmp_path)
+    prompt = make_prompt(15, 100)
+    _, expected = reference_greedy(weights, prompt, STEPS)
+    looked_up: list[list[int]] = []
+    read_ahead: list[list[int]] = []
+    gather = NGramTable.gather
+
+    def recorded_gather(table: NGramTable, ids: np.ndarray) -> list[np.ndarray]:
+        looked_up.append(ids.reshape(-1).tolist())
+        return gather(table, ids)
+
+    def recorded_prefetch(table: NGramTable, ids: np.ndarray) -> None:
+        read_ahead.append(ids.reshape(-1).tolist())
+
+    monkeypatch.setattr(NGramTable, "gather", recorded_gather)
+    monkeypatch.setattr(NGramTable, "prefetch", recorded_prefetch)
+    scheduler = make_scheduler(tmp_path, 4, "metal", max_extend_tokens=32)
+    assert greedy(scheduler, prompt) == expected
+    # 100 tokens in chunks of 32: four prefill lookups, the first three with a chunk after.
+    assert len(read_ahead) == 3
+    assert read_ahead == [rows[: len(ahead)] for rows, ahead in zip(looked_up[1:4], read_ahead)]
+    assert sum(len(rows) for rows in read_ahead) == sum(len(rows) for rows in looked_up[1:4])
+
+
+def test_read_ahead_rows_are_served_from_the_cache(tmp_path: Path) -> None:
+    save_checkpoint(random_weights(seed=16), tmp_path)
+    scheduler = make_scheduler(tmp_path, 4, "metal")
+    model = scheduler.engine.model
+    assert isinstance(model, Qwen4ExpForCausalLM)
+    table = next(layer.ple.table for layer in model.model.layers if layer.has_ple)
+    assert table is not None
+    ids = np.arange(40, dtype=np.int64)
+    table.prefetch(ids)
+    # The one prefetch thread runs its reads in order: an empty one after them waits them out.
+    table.prefetcher.submit(table.gather, ids[:0]).result()
+    misses = table.store.misses
+    table.gather(ids)
+    assert table.store.misses == misses
 
 
 def test_decode_graphs_stop_at_one_lookup_post(tmp_path: Path) -> None:

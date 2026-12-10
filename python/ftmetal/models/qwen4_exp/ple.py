@@ -21,6 +21,7 @@ import json
 import math
 import re
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import mlx.core as mx
@@ -68,6 +69,10 @@ ROW_CACHE_ROWS = 1 << 21
 # Threads reading cold rows beside a gather's caller: the internal SSD serves random reads
 # about 20x faster at 32 in flight than at one (M4 Pro, 2026-10).
 IO_THREADS = 32
+# The scales and biases parts, read through the page cache: 2 + 2 bytes per group of a row,
+# 4096 of the real table's rows to a page, so the page cache comes to hold them (1.2 GiB for
+# the 35B 4-bit table) and a missed row reads only its weight part from the SSD.
+PAGE_CACHED_PARTS = [1, 2]
 # A decode step's post left unanswered this long fails (the offload lookup's timeout).
 STALL_TIMEOUT_S = 10.0
 
@@ -186,11 +191,19 @@ class NGramTable:
         # The row store's cache: each row's parts and its row id.
         self.cache_bytes = ROW_CACHE_ROWS * (sum(row_bytes) + 8)
         self.store = _C.PleRowStore(
-            files, parts, shard_starts.tolist(), row_bytes, ROW_CACHE_ROWS, IO_THREADS
+            files,
+            parts,
+            shard_starts.tolist(),
+            row_bytes,
+            ROW_CACHE_ROWS,
+            IO_THREADS,
+            PAGE_CACHED_PARTS,
         )
         # The packed words and the groups per row give the scheme of row_width-wide rows.
         self.bits = row_bytes[0] * 8 // row_width
         self.group_size = row_width // (row_bytes[1] // self.part_dtypes[1].size)
+        # Reads a coming lookup's rows into the store's cache, one request at a time.
+        self.prefetcher = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-prefetch")
 
     def dequantize(self, parts: PleRowParts, dtype: mx.Dtype) -> mx.array:
         """Rows [N, row_width] of their parts, uint8 [N, part bytes] each."""
@@ -205,12 +218,22 @@ class NGramTable:
         else:
             return (rows.astype(mx.float32) * self.scale).astype(dtype)
 
-    def lookup(self, ids: np.ndarray, dtype: mx.Dtype) -> mx.array:
-        """The rows of ids int64 [N], dequantized [N, row_width]."""
+    def gather(self, ids: np.ndarray) -> list[np.ndarray]:
+        """The row parts of ids int64 [N], uint8 [N, part bytes] each, read through the cache."""
         flat = np.ascontiguousarray(ids.reshape(-1), dtype=np.int64)
         parts = [np.empty((flat.size, width), dtype=np.uint8) for width in self.row_bytes]
         self.store.gather(flat, *parts)
+        return parts
+
+    def lookup(self, ids: np.ndarray, dtype: mx.Dtype) -> mx.array:
+        """The rows of ids int64 [N], dequantized [N, row_width]."""
+        parts = self.gather(ids)
         return self.dequantize(PleRowParts(*(mx.array(part) for part in parts)), dtype)
+
+    def prefetch(self, ids: np.ndarray) -> None:
+        """Reads the rows of ids into the store's cache off the caller's thread, so a lookup of
+        them to come finds them there. A read error is left for that lookup to raise."""
+        self.prefetcher.submit(self.gather, ids)
 
     def start_lookup(self, eos_token_id: int) -> StepLookup:
         """Start the service that answers in-step lookups of this table's rows."""
@@ -323,22 +346,11 @@ class Qwen4ExpPLE(BaseOP):
                 for i in range(len(batch.padded_reqs))
             ]
         else:
-            histories = []
-            for req in batch.padded_reqs:
-                before = req.input_ids[max(0, req.cached_len - context_len) : req.cached_len]
-                pad = np.full(context_len - before.size, self.eos_token_id)
-                chunk = req.input_ids[req.cached_len : req.device_len]
-                history = np.concatenate([pad, before, chunk]).astype(np.int64)
-                # Image rows hash as the placeholder token, never as their content pad ids.
-                if self.image_token_id is None:
-                    histories.append(history)
-                else:
-                    histories.append(restore_placeholder(history, self.image_token_id))
-        # (token, previous, before previous) per token, the service's own hash.
-        triples = np.concatenate(
-            [np.stack([history[2:], history[1:-1], history[:-2]], axis=1) for history in histories]
-        )
-        ids = self.lookup.service.ngram_ids(np.ascontiguousarray(triples))
+            histories = [
+                self.history(req.input_ids, req.cached_len, req.device_len)
+                for req in batch.padded_reqs
+            ]
+        ids = self.ngram_ids(histories)
         contexts = np.stack([history[-context_len:] for history in histories]).astype(np.int32)
         context_pool = scatter_rows(
             pool.slot_states[self.context_name], mx.array(contexts), metadata.cache_indices
@@ -357,7 +369,43 @@ class Qwen4ExpPLE(BaseOP):
                 mx.array([metadata.track_slots_host[i] for i in tracked], dtype=mx.int32),
             )
         pool.slot_states[self.context_name] = context_pool
-        return self.table.lookup(ids, self.embedding_dtype).reshape(len(ids), -1)
+        rows = self.table.lookup(ids, self.embedding_dtype).reshape(len(ids), -1)
+        if not batch.is_decode:
+            self.prefetch_next_chunks(batch)
+        return rows
+
+    def history(self, input_ids: np.ndarray, start: int, end: int) -> np.ndarray:
+        """The ids the n-grams of input_ids[start:end] hash, int64: the context before start
+        (eos where the prompt starts), then the tokens."""
+        before = input_ids[max(0, start - self.context_len) : start]
+        pad = np.full(self.context_len - before.size, self.eos_token_id)
+        history = np.concatenate([pad, before, input_ids[start:end]]).astype(np.int64)
+        # Image rows hash as the placeholder token, never as their content pad ids.
+        if self.image_token_id is None:
+            return history
+        else:
+            return restore_placeholder(history, self.image_token_id)
+
+    def ngram_ids(self, histories: list[np.ndarray]) -> np.ndarray:
+        """The table rows of every token of histories, by the service's own hash."""
+        # (token, previous, before previous) per token.
+        triples = np.concatenate(
+            [np.stack([history[2:], history[1:-1], history[:-2]], axis=1) for history in histories]
+        )
+        return self.lookup.service.ngram_ids(np.ascontiguousarray(triples))
+
+    def prefetch_next_chunks(self, batch: Batch) -> None:
+        """Has the table read, while this prefill chunk runs on the GPU, the rows of the tokens
+        each request prefills next."""
+        assert self.table is not None
+        histories = []
+        for req in batch.padded_reqs:
+            if req.upcoming_ids is not None:
+                context = req.input_ids[max(0, req.device_len - self.context_len) :]
+                tail = np.concatenate([context, req.upcoming_ids])
+                histories.append(self.history(tail, context.size, tail.size))
+        if histories:
+            self.table.prefetch(self.ngram_ids(histories))
 
     def step_embeddings(self, hyper: mx.array, ticket: mx.array) -> mx.array:
         """A posted decode step's n-gram rows [T, ple_embed_dim], from the service once the
