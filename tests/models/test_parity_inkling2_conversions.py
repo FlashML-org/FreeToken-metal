@@ -30,9 +30,8 @@ import pytest
 from ftmetal.core import SamplingParams
 from ftmetal.engine.config import EngineConfig
 from ftmetal.layers.moe import MoELayer
-from ftmetal.models.inkling2.layout import mlx_layout, quantization
 from ftmetal.models.inkling2.model import Inkling2LoopForCausalLM
-from ftmetal.models.inkling2.weight import EXPERT_PARTS, Q_PARTS
+from ftmetal.models.inkling2.weight import EXPERT_PARTS, Q_PARTS, mlx_layout, quantization
 from ftmetal.scheduler.scheduler import Scheduler
 from tiny_inkling2_conversions import CONVERTERS, EXPERT_MODULES, quantized_conversion
 from tiny_inkling2_conversions import save_conversion as save_state

@@ -22,9 +22,8 @@ import pytest
 
 from ftmetal.models.inkling2 import vision
 from ftmetal.models.inkling2.config import parse_config
-from ftmetal.models.inkling2.layout import mlx_layout
 from ftmetal.models.inkling2.vision import Inkling2VisionModel, parse_vision_config
-from ftmetal.models.inkling2.weight import TOWER
+from ftmetal.models.inkling2.weight import TOWER, mlx_layout
 from ftmetal.models.loader import apply_rules, config_float, config_int, load_state
 from ftmetal.models.register import model_weight_rules
 from tiny_inkling2_model import (
