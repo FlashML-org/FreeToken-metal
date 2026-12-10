@@ -114,7 +114,8 @@ REASONING_CASES: list[tuple[str, bool, list[str], str, str, str]] = [
         '<|content_invoke_tool_json|>{"name":"get_weather","args":{}}<|end_message|>',
         '<|content_invoke_tool_json|>{"name":"get_weather","args":{}}<|end_message|>',
     ),
-    # A marker spelled inside one of a tool call's JSON strings is the string's text.
+    # The end token spelled inside one of a tool call's JSON strings is the string's text,
+    # escaped for the tool parser.
     (
         "inkling2",
         False,
@@ -123,8 +124,20 @@ REASONING_CASES: list[tuple[str, bool, list[str], str, str, str]] = [
             'sage|>b"}}<|end_message|>',
         ],
         "",
-        '<|content_invoke_tool_json|>{"args":{"city":"a\\"<|end_message|>b"}}<|end_message|>',
-        '<|content_invoke_tool_json|>{"args":{"city":"a\\"<|end_message|>b"}}<|end_message|>',
+        '<|content_invoke_tool_json|>{"args":{"city":"a\\"\\u003c|end_message|>b"}}<|end_message|>',
+        '<|content_invoke_tool_json|>{"args":{"city":"a\\"\\u003c|end_message|>b"}}<|end_message|>',
+    ),
+    # Unless a new segment follows it: the JSON's string never closed, and the turn goes on.
+    (
+        "inkling2",
+        False,
+        [
+            '<|message_model|>write<|content_invoke_tool_json|>{"args":{"path":"C:\\"}}<|end_message|>',
+            "<|message_model|><|content_text|>Done.<|end_message|>",
+        ],
+        "",
+        '<|content_invoke_tool_json|>{"args":{"path":"C:\\"}}<|end_message|>Done.',
+        '<|content_invoke_tool_json|>{"args":{"path":"C:\\"}}<|end_message|>Done.',
     ),
     # A tool segment that breaks off inside a string stays open.
     (
@@ -247,11 +260,11 @@ TOOL_CALL_CASES: list[tuple[str, list[str], str, list[tuple[str, dict[str, JsonV
         "Checking.",
         [("get_weather", {"city": "Paris", "days": 3}), ("get_time", {"zone": "CET"})],
     ),
-    # The block's end token inside a string is the string's; the text between blocks is kept.
+    # The end token of a string arrives escaped; the text between blocks is kept.
     (
         "inkling2",
         [
-            'Checking.<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"a<|end_mes',
+            'Checking.<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"a\\u003c|end_mes',
             'sage|>b","days":3}}<|end_message|>Then.<|content_invoke_tool_json|>',
             '{"name":"get_time","args":{"zone":"CET"}}<|end_message|>Done.',
         ],
@@ -268,6 +281,28 @@ def test_an_inkling2_call_cut_off_keeps_the_arguments_that_parse() -> None:
     )
     assert parser.finalize_stream() == []
     assert parser.unstreamed_arguments(0) == '{"days": 3, "city": "Par"}'
+
+
+def test_an_inkling2_call_of_mismatched_brackets_does_not_stop_the_stream() -> None:
+    parser = FunctionCallParser(TOOLS, "inkling2")
+    events = parser.parse_stream_events(
+        '<|content_invoke_tool_json|>{"name":"get_weather","args":{"days":[1,'
+    )
+    events += parser.parse_stream_events("2}}<|end_message|>Done.")
+    text = [payload for kind, payload in events if kind == "text"]
+    assert "".join(text) + parser.finish_stream() == "Done."
+
+
+def test_an_inkling2_call_cut_inside_a_string_leaks_none_of_it() -> None:
+    """One-shot: the end token spelled in the cut call's string is not where content resumes."""
+    text = (
+        '<|message_model|>get_time<|content_invoke_tool_json|>{"name":"get_time","args":'
+        '{"zone":"CET"}}<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>'
+        '{"name":"get_weather","args":{"city":"a<|end_message|>b'
+    )
+    _, content = ReasoningParser("inkling2").parse_non_stream(text)
+    one_shot = FunctionCallParser(TOOLS, "inkling2").parse_non_stream(content)
+    assert one_shot.normal_text == "" and [call.name for call in one_shot.calls] == ["get_time"]
 
 
 @pytest.mark.parametrize(("name", "chunks", "content", "calls"), TOOL_CALL_CASES)

@@ -48,7 +48,6 @@ from .reasoning_parser import (
     ATEM_START,
     atem_hold_len,
     atem_marker_inside,
-    inkling_json_string_state,
 )
 
 try:
@@ -3618,8 +3617,6 @@ class Inkling2Detector(BaseFormatDetector):
     _head = re.compile(
         r'\s*\{\s*"name"\s*:\s*("(?:[^"\\]|\\.)*")\s*,\s*"(?:args|arguments)"\s*:\s*'
     )
-    # what may still turn out to be the closing brace of the outer object
-    _tail = re.compile(r"\s*\}?\s*$")
 
     def __init__(self):
         super().__init__()
@@ -3631,6 +3628,13 @@ class Inkling2Detector(BaseFormatDetector):
 
     def has_tool_call(self, text: str) -> bool:
         return self.bot_token in text
+
+    @staticmethod
+    def _settled(args: str) -> str:
+        """``args`` without what may still turn out to be the closing brace of the outer
+        object (no regex: this runs on the whole argument text at every delta)."""
+        settled = args.rstrip()
+        return settled[:-1].rstrip() if settled.endswith("}") else settled
 
     def _call(self, body: str, tools: List[Tool]) -> Optional[ToolCallItem]:
         try:
@@ -3654,14 +3658,6 @@ class Inkling2Detector(BaseFormatDetector):
             parameters=json.dumps(args, ensure_ascii=False),
         )
 
-    def _block_end(self, text: str, body_at: int) -> int:
-        """Where the eot token of the block whose body starts at ``body_at`` is, -1 before it
-        arrives; one spelled inside a JSON string of the body is that string's text."""
-        end = text.find(self.eot_token, body_at)
-        while end != -1 and inkling_json_string_state(text[body_at:end]):
-            end = text.find(self.eot_token, end + 1)
-        return end
-
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         # the text outside the blocks, as streaming sends it; a block left open ends it
         normal: list[str] = []
@@ -3669,7 +3665,7 @@ class Inkling2Detector(BaseFormatDetector):
         at = 0
         while True:
             start = text.find(self.bot_token, at)
-            end = -1 if start == -1 else self._block_end(text, start + len(self.bot_token))
+            end = -1 if start == -1 else text.find(self.eot_token, start)
             if end == -1:
                 normal.append(text[at:] if start == -1 else text[at:start])
                 break
@@ -3696,7 +3692,7 @@ class Inkling2Detector(BaseFormatDetector):
                 break
             normal.append(buf[:start])
             body_at = start + len(self.bot_token)
-            end = self._block_end(buf, body_at)
+            end = buf.find(self.eot_token, body_at)
             if end == -1:
                 self._buffer = buf[start:]
                 self._stream_args(buf[body_at:], tools, calls)
@@ -3731,7 +3727,7 @@ class Inkling2Detector(BaseFormatDetector):
             return
         args = body[self._open["args_at"] :]
         args = args[: len(args) - self._ends_with_partial_token(args, self.eot_token)]
-        self._send_args(self._open, args[: self._tail.search(args).start()], calls)
+        self._send_args(self._open, self._settled(args), calls)
 
     def _send_args(self, block: dict, ready: str, calls: list[ToolCallItem]) -> None:
         fragment = ready[len(block["streamed"]) :]
@@ -3758,8 +3754,7 @@ class Inkling2Detector(BaseFormatDetector):
             return
         if opened["drop"]:
             return
-        args = body[opened["args_at"] :]
-        args = args[: self._tail.search(args).start()]
+        args = self._settled(body[opened["args_at"] :])
         self._send_args(opened, args, calls)
         try:
             self.prev_tool_call_arr[-1]["arguments"] = json.loads(args)
@@ -3771,7 +3766,8 @@ class Inkling2Detector(BaseFormatDetector):
         """A call the generation cut off keeps what parses of its streamed arguments."""
         try:
             self.prev_tool_call_arr[-1]["arguments"] = _partial_json_loads(args, Allow.ALL)[0]
-        except (MalformedJSON, JSONDecodeError):
+        except Exception:
+            # not a prefix of any JSON (mismatched brackets raise an AssertionError there)
             pass
 
     def finalize_streaming(self) -> List[ToolCallItem]:

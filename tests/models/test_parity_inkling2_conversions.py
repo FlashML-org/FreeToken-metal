@@ -320,6 +320,8 @@ UNKNOWN_TENSORS = {
         "audio_tower.proj.weight": None,
         "vision_tower.layers.0.self_attn.x_proj.weight": None,
         "vision_tower.head.weight": None,
+        # The release's name of a tensor the conversion already holds under its own.
+        "vision_tower.layers.0.ln_1.weight": None,
     },
     "mlx-lm": {
         "model.language_model.layers.0.self_attn.x_proj.weight": (
@@ -351,6 +353,14 @@ def test_the_prediction_head_is_left_out_and_unknown_tensors_refused(
         message = rf"unexpected inkling2 (vision )?tensor {re.escape(refused or name)}$"
         with pytest.raises(ValueError, match=message):
             mlx_layout(state | {name: mx.zeros((2,))})
+
+
+def test_a_release_layers_unknown_tensor_keeps_its_name_for_the_load_to_refuse() -> None:
+    weights = random_weights(seed=34)
+    unknown = ("layers.0.attn_sconv.bias", "layers.0.controllers.q.down_weight")
+    expected, _ = mlx_layout(weights)
+    state, _ = mlx_layout(weights | {f"model.llm.{name}": mx.zeros((2,)) for name in unknown})
+    assert set(state) - set(expected) == {f"model.{name}" for name in unknown}
 
 
 def test_an_unnamed_float_block_modules_mode_is_read_from_its_shape() -> None:

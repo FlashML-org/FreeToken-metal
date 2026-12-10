@@ -56,7 +56,7 @@ TOWER = "visual."
 GATES = {"attn_gates": ("attn", "k", "v"), "mlp_gate": ("mlp",)}
 # A loop layer's controller tensor, in the release and in an mlx-vlm conversion alike: the
 # input it gates and its projection.
-CONTROLLER = re.compile(r"controllers\.(\w+)\.(down|forget|gain)_weight")
+CONTROLLER = re.compile(r"controllers\.(attn|k|v|mlp)\.(down|forget|gain)_weight")
 # MLX's nvfp4 global scale (an mlx-lm or oQ conversion's global_scale) over the release's
 # amax / outer denominator (weight_scale_2): the largest e2m1 code times the largest e4m3 scale.
 NVFP4_GLOBAL_SCALE = 6.0 * 448.0
@@ -283,9 +283,14 @@ def tower_tensors(
 ) -> dict[str, mx.array]:
     """The vision tower stored under prefix, under the model's keys: its tensors by the
     release's names, which renames give from an mlx-vlm conversion's."""
-    keys = {
-        renamed(key.removeprefix(prefix), renames): key for key in state if key.startswith(prefix)
-    }
+    keys: dict[str, str] = {}
+    for key in state:
+        if key.startswith(prefix):
+            leaf = renamed(key.removeprefix(prefix), renames)
+            if leaf in keys:
+                # One tensor under a conversion's name and under the release's it renames to.
+                raise ValueError(f"unexpected inkling2 vision tensor {key}")
+            keys[leaf] = key
     out: dict[str, mx.array] = {}
     for leaf, key in keys.items():
         layer = TOWER_LAYER.fullmatch(leaf)
@@ -356,6 +361,7 @@ def release_layout(
         layer = RELEASE_LAYER.fullmatch(key)
         if layer is not None:
             layer_id, layer_leaf = int(layer.group(1)), layer.group(2)
+            module, _, conv_leaf = layer_leaf.rpartition(".")
             expert = RELEASE_EXPERT.fullmatch(layer_leaf)
             controller = CONTROLLER.fullmatch(layer_leaf)
             if expert is not None:
@@ -367,10 +373,7 @@ def release_layout(
                 input_norms.setdefault(layer_id, {})[layer_leaf.removesuffix(".weight")] = tensor
             elif layer_leaf == "mlp_norm.weight":
                 out[f"model.layers.{layer_id}.mlp_norm.weight"] = tensor[None]
-            elif layer_leaf.rpartition(".")[0] in RELEASE_CONVS and not layer_leaf.endswith(
-                "_proj"
-            ):
-                module, _, conv_leaf = layer_leaf.rpartition(".")
+            elif module in RELEASE_CONVS and conv_leaf in ("weight", "static_w"):
                 taps = conv_taps(conv_leaf, tensor)
                 out[f"model.layers.{layer_id}.{RELEASE_CONVS[module]}"] = taps
             elif layer_leaf == "attn.rel_logits_proj.proj":

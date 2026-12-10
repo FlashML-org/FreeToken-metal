@@ -962,6 +962,8 @@ INKLING_KINDS = {
     INKLING_TOOL_JSON: "tool",
 }
 INKLING_TOKENS = (INKLING_HEADER, INKLING_END, INKLING_EOS, *INKLING_KINDS)
+# what follows the end token of a segment, when anything does
+INKLING_NEXT = (INKLING_HEADER, INKLING_EOS)
 # longest tool name a <|message_model|> header may carry before its content marker
 INKLING_HEADER_SPAN = 256
 
@@ -1085,13 +1087,29 @@ class Inkling2ReasoningParser(BaseReasoningParser):
                     continue
                 break
             # body
-            ends = (INKLING_END, INKLING_EOS, INKLING_HEADER)
-            pos, tok = _earliest(buf, ends)
-            if self._kind == "tool":
-                # a marker spelled inside one of the call's JSON strings is that string's text
-                while tok is not None and inkling_json_string_state(buf[:pos], self._json_state):
-                    after, tok = _earliest(buf[pos + 1 :], ends)
-                    pos += 1 + after
+            pos, tok = _earliest(buf, (INKLING_END, INKLING_EOS, INKLING_HEADER))
+            if tok is not None and self._kind == "tool":
+                state = inkling_json_string_state(buf[:pos], self._json_state)
+                follows = buf[pos + len(tok) :]
+                # inside one of the call's JSON strings the end token ends the segment only
+                # where a new segment or the end of the turn follows it (the JSON is broken)
+                ends_segment = tok == INKLING_END and (
+                    follows.startswith(INKLING_NEXT) if follows else final
+                )
+                if state and not ends_segment:
+                    undecided = any(nxt.startswith(follows) for nxt in INKLING_NEXT)
+                    if tok == INKLING_END and not final and undecided:
+                        # what follows the end token is not out yet
+                        emit("tool", buf[:pos])
+                        self._json_state = state
+                        self._buffer = buf[pos:]
+                        break
+                    # the string's text: the end token escaped, as the tool parser scans for it
+                    spelled = "\\u003c" + tok[1:] if tok == INKLING_END else tok
+                    emit("tool", buf[:pos] + spelled)
+                    self._json_state = 1
+                    self._buffer = follows
+                    continue
             if tok is None:
                 hold = 0 if final else _inkling_hold_len(buf)
                 emit(self._kind, buf[: len(buf) - hold])
