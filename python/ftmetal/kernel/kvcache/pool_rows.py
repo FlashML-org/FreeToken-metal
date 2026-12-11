@@ -1,5 +1,4 @@
-"""In-place row writes into pools, each returning the pool for its caller to rebind, and
-the read of an int8 K/V pool's rows."""
+"""In-place row writes into pools. Every call returns the pool; callers rebind it."""
 
 import mlx.core as mx
 
@@ -44,18 +43,8 @@ def kv_write_int8(
     return k_cache, v_cache, kv_scale
 
 
-def kv_read_int8(
-    k_cache: mx.array, v_cache: mx.array, kv_scale: mx.array, src_ids: mx.array, dtype: mx.Dtype
-) -> tuple[mx.array, mx.array]:
-    """The slots src_ids [N] of int8 caches as (k, v) [N, Hkv, D] in dtype: each vector its
-    codes times its scale, as the attention kernels read it."""
-    k, v = _C.kv_read_int8(k_cache, v_cache, kv_scale, src_ids, dtype)
-    return k, v
-
-
 __all__ = [
     "copy_rows",
-    "kv_read_int8",
     "kv_write",
     "kv_write_int8",
     "scatter_rows",

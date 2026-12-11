@@ -58,23 +58,11 @@ std::vector<mx::array> kv_write_int8(
     const mx::array& out_loc,
     mx::StreamOrDevice s = {});
 
-// Its inverse over listed slots: (k, v) [len(src_ids), Hkv, D] in dtype, each vector its codes
-// times its scale.
-std::vector<mx::array> kv_read_int8(
-    const mx::array& k_cache,
-    const mx::array& v_cache,
-    const mx::array& kv_scale,
-    const mx::array& src_ids,
-    mx::Dtype dtype,
-    mx::StreamOrDevice s = {});
-
-enum class RowsKind { Scatter, Copy, Zero, KVWrite, KVWriteInt8, KVReadInt8 };
+enum class RowsKind { Scatter, Copy, Zero, KVWrite, KVWriteInt8 };
 
 class PoolRows : public mx::Primitive {
  public:
-  // rows_dtype: what KVReadInt8 returns its rows in, the one output dtype no input carries.
-  PoolRows(mx::Stream stream, RowsKind kind, mx::Dtype rows_dtype = mx::float32)
-      : mx::Primitive(stream), kind_(kind), rows_dtype_(rows_dtype) {}
+  PoolRows(mx::Stream stream, RowsKind kind) : mx::Primitive(stream), kind_(kind) {}
 
   void eval_cpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override;
   void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override;
@@ -90,10 +78,8 @@ class PoolRows : public mx::Primitive {
       const mx::array* src_ids,
       const mx::array& dst_ids);
   void encode_kv_write_int8(const std::vector<mx::array>& inputs, std::vector<mx::array>& pools);
-  void encode_kv_read_int8(const std::vector<mx::array>& inputs, std::vector<mx::array>& rows);
 
   RowsKind kind_;
-  mx::Dtype rows_dtype_;
 };
 
 } // namespace ftmetal

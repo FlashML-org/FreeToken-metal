@@ -58,32 +58,6 @@ void check_rows(const mx::array& pool, const mx::array& rows, const mx::array& i
   }
 }
 
-void check_int8_pools(
-    const mx::array& k_cache,
-    const mx::array& v_cache,
-    const mx::array& kv_scale,
-    const std::string& kernel) {
-  if (k_cache.dtype() != mx::int8 || v_cache.dtype() != mx::int8 ||
-      kv_scale.dtype() != mx::float32) {
-    throw std::invalid_argument("ftmetal " + kernel + ": int8 k/v caches and an fp32 kv_scale");
-  }
-  if (k_cache.ndim() != 3 || v_cache.shape() != k_cache.shape() || kv_scale.ndim() != 3 ||
-      kv_scale.shape(0) != k_cache.shape(0) || kv_scale.shape(1) != k_cache.shape(1) ||
-      kv_scale.shape(2) != 2) {
-    throw std::invalid_argument(
-        "ftmetal " + kernel + ": k/v cache [slots, Hkv, D] and kv_scale [slots, Hkv, 2]");
-  }
-  if (k_cache.shape(2) % 32 != 0) {
-    throw std::invalid_argument("ftmetal " + kernel + ": head_dim must be a multiple of 32");
-  }
-}
-
-void check_float_dtype(mx::Dtype dtype, const std::string& kernel) {
-  if (dtype != mx::float16 && dtype != mx::bfloat16 && dtype != mx::float32) {
-    throw std::invalid_argument("ftmetal " + kernel + ": k and v are half, bfloat or float");
-  }
-}
-
 } // namespace
 
 void init_pool_rows_library(const std::string& source) {
@@ -170,8 +144,22 @@ std::vector<mx::array> kv_write_int8(
     const mx::array& out_loc,
     mx::StreamOrDevice s) {
   check_ids(out_loc, "out_loc");
-  check_int8_pools(k_cache, v_cache, kv_scale, "kv_write_int8");
-  check_float_dtype(k.dtype(), "kv_write_int8");
+  if (k_cache.dtype() != mx::int8 || v_cache.dtype() != mx::int8 ||
+      kv_scale.dtype() != mx::float32) {
+    throw std::invalid_argument("ftmetal kv_write_int8: int8 k/v caches and an fp32 kv_scale");
+  }
+  if (k_cache.ndim() != 3 || v_cache.shape() != k_cache.shape() || kv_scale.ndim() != 3 ||
+      kv_scale.shape(0) != k_cache.shape(0) || kv_scale.shape(1) != k_cache.shape(1) ||
+      kv_scale.shape(2) != 2) {
+    throw std::invalid_argument(
+        "ftmetal kv_write_int8: k/v cache [slots, Hkv, D] and kv_scale [slots, Hkv, 2]");
+  }
+  if (k_cache.shape(2) % 32 != 0) {
+    throw std::invalid_argument("ftmetal kv_write_int8: head_dim must be a multiple of 32");
+  }
+  if (k.dtype() != mx::float16 && k.dtype() != mx::bfloat16 && k.dtype() != mx::float32) {
+    throw std::invalid_argument("ftmetal kv_write_int8: k and v are half, bfloat or float");
+  }
   if (v.dtype() != k.dtype()) {
     throw std::invalid_argument("ftmetal kv_write_int8: k and v share a dtype");
   }
@@ -192,25 +180,6 @@ std::vector<mx::array> kv_write_int8(
        mx::contiguous(out_loc, false, stream)});
 }
 
-std::vector<mx::array> kv_read_int8(
-    const mx::array& k_cache,
-    const mx::array& v_cache,
-    const mx::array& kv_scale,
-    const mx::array& src_ids,
-    mx::Dtype dtype,
-    mx::StreamOrDevice s) {
-  check_ids(src_ids, "src_ids");
-  check_int8_pools(k_cache, v_cache, kv_scale, "kv_read_int8");
-  check_float_dtype(dtype, "kv_read_int8");
-  mx::Shape shape = {src_ids.shape(0), k_cache.shape(1), k_cache.shape(2)};
-  auto stream = mx::to_stream(s);
-  return mx::array::make_arrays(
-      {shape, shape},
-      {dtype, dtype},
-      std::make_shared<PoolRows>(stream, RowsKind::KVReadInt8, dtype),
-      {k_cache, v_cache, kv_scale, mx::contiguous(src_ids, false, stream)});
-}
-
 const char* PoolRows::name() const {
   switch (kind_) {
     case RowsKind::Scatter:
@@ -223,15 +192,13 @@ const char* PoolRows::name() const {
       return "KVWrite";
     case RowsKind::KVWriteInt8:
       return "KVWriteInt8";
-    case RowsKind::KVReadInt8:
-      return "KVReadInt8";
   }
   return "PoolRows";
 }
 
 bool PoolRows::is_equivalent(const mx::Primitive& other) const {
   auto* rows = dynamic_cast<const PoolRows*>(&other);
-  return rows != nullptr && rows->kind_ == kind_ && rows->rows_dtype_ == rows_dtype_;
+  return rows != nullptr && rows->kind_ == kind_;
 }
 
 void PoolRows::eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) {
@@ -264,44 +231,7 @@ void PoolRows::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::ar
       }
       encode_kv_write_int8(inputs, outputs);
       break;
-    case RowsKind::KVReadInt8:
-      for (auto& rows : outputs) {
-        rows.set_data(mx::allocator::malloc(rows.nbytes()));
-      }
-      encode_kv_read_int8(inputs, outputs);
-      break;
   }
-}
-
-void PoolRows::encode_kv_read_int8(
-    const std::vector<mx::array>& inputs,
-    std::vector<mx::array>& rows) {
-  int num_rows = rows[0].shape(0);
-  if (num_rows == 0) {
-    return;
-  }
-  for (int i = 0; i < 3; ++i) {
-    if (!inputs[i].flags().row_contiguous) {
-      throw std::runtime_error("ftmetal kv_read_int8: pools must be row contiguous");
-    }
-  }
-  int heads_dim[2] = {rows[0].shape(1), rows[0].shape(2)};
-
-  auto s = stream();
-  auto& d = mx::metal::device(s.device);
-  auto* library = d.get_library(LIBRARY_NAME, [&]() { return pool_rows_source; });
-  auto* kernel = d.get_kernel("kv_read_int8_" + metal_type(rows[0].dtype()), library);
-
-  auto& encoder = mx::metal::get_command_encoder(s);
-  encoder.set_compute_pipeline_state(kernel);
-  for (int i = 0; i < 4; ++i) {
-    encoder.set_input_array(inputs[i], i);
-  }
-  encoder.set_bytes(heads_dim, 2, 4);
-  encoder.set_output_array(rows[0], 5);
-  encoder.set_output_array(rows[1], 6);
-  // One simdgroup per (row, kv head).
-  encoder.dispatch_threadgroups(MTL::Size(heads_dim[0], num_rows, 1), MTL::Size(32, 1, 1));
 }
 
 void PoolRows::encode_kv_write_int8(

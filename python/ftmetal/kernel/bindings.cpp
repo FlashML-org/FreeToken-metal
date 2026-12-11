@@ -97,18 +97,6 @@ NB_MODULE(_C, m) {
       "kv_write into int8 caches with one fp32 scale per vector, in place; returns (k_cache, v_cache, kv_scale).");
 
   m.def(
-      "kv_read_int8",
-      &ftmetal::kv_read_int8,
-      "k_cache"_a,
-      "v_cache"_a,
-      "kv_scale"_a,
-      "src_ids"_a,
-      "dtype"_a,
-      nb::kw_only(),
-      "stream"_a = nb::none(),
-      "Listed slots of int8 caches as (k, v) in dtype, codes times scales.");
-
-  m.def(
       "gdn_decode",
       &ftmetal::gdn_decode,
       "conv_pool"_a,

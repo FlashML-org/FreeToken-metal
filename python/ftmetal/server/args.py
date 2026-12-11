@@ -412,8 +412,8 @@ def parse_args(argv: list[str], prog: str) -> ServerArgs:
         choices=get_args(KVCacheDtypeChoice),
         default=ServerArgs.kv_cache_dtype,
         help="what the KV cache stores keys and values in: auto is the model's dtype (bf16); "
-        "int8 is one byte per element with a scale per token and head, about twice the "
-        "context in the same memory",
+        "int8 is one byte per element with a scale per key and per value vector, about "
+        "twice the context in the same memory",
     )
     parser.add_argument(
         "--swa-windows",

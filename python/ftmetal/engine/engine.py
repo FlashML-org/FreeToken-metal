@@ -190,12 +190,20 @@ class Engine:
         self.dtype = config.dtype
         # Fail on an attention type or page size the backend's kernels reject before any pool
         # is allocated.
-        paged_types = frozenset(
-            spec.attn_type
+        paged_specs = [
+            spec
             for spec in config.model_config.kv_cache_group_specs()
             if spec.attn_type is not AttnType.LINEAR
-        )
+        ]
+        paged_types = frozenset(spec.attn_type for spec in paged_specs)
         check_attention_backend(config.attention_backend, config.page_size, paged_types)
+        # The int8 write and read split a head dim over 32 lanes.
+        for spec in paged_specs:
+            if config.kv_dtype == mx.int8 and spec.head_dim % 32 != 0:
+                raise ValueError(
+                    f"--kv-cache-dtype int8 needs head dims that are multiples of 32, "
+                    f"{spec.name} has {spec.head_dim}"
+                )
 
         # The image processor of a served vision tower: the warm-up's dummy image and the
         # largest image the encoder's reserve covers.
