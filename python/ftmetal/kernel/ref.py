@@ -58,7 +58,8 @@ def gdn_decode_step_ref(
     slots: mx.array,
     positions: mx.array,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    """Functional fp32 reference of gdn_decode_step with the same ring semantics."""
+    """Functional fp32 reference of gdn_decode_step with the same ring semantics; the state is
+    read into fp32 and stored back in state_pool's dtype."""
     num_v_heads, value_dim, key_dim = state_pool.shape[1:]
     conv_kernel, conv_dim = conv_pool.shape[1:]
     num_k_heads = (conv_dim - num_v_heads * value_dim) // (2 * key_dim)
@@ -87,14 +88,14 @@ def gdn_decode_step_ref(
         group = num_v_heads // num_k_heads
         k_heads = mx.repeat(k, group, axis=0)  # [Hv, Dk]
         q_heads = mx.repeat(q, group, axis=0)
-        state = state_pool[slot] * decay[:, None, None]  # [Hv, Dv, Dk]
+        state = state_pool[slot].astype(mx.float32) * decay[:, None, None]  # [Hv, Dv, Dk]
         kv = (state * k_heads[:, None, :]).sum(axis=-1)  # [Hv, Dv]
         delta = (v - kv) * beta[:, None]
         state = state + delta[:, :, None] * k_heads[:, None, :]
         y = (state * q_heads[:, None, :]).sum(axis=-1)
         ys.append(y.astype(conv_in.dtype))
         state_out_pool = scatter_rows_ref(
-            state_out_pool, state[None], mx.array([slot], dtype=mx.int32)
+            state_out_pool, state[None].astype(state_pool.dtype), mx.array([slot], dtype=mx.int32)
         )
         new_ring = conv_pool[slot]
         new_ring[position % conv_kernel] = conv_in[i]

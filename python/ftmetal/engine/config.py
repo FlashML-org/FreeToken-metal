@@ -12,7 +12,8 @@ working set less a headroom; the two cache size fields are checked exclusive her
 flags; moe_victim_cache_gib sizes the offload's host victim cache, which FreeToken does not
 have; no kv_reserve_tokens and no moe_cache_auto: what the KV pools keep before the experts is
 the context (reserved_context_tokens), and an offload without a cache size gives the experts
-the rest.
+the rest; mamba_ssm_cache_dtype defaults to float32, not to FREETOKEN_MAMBA_SSM_DTYPE (no
+environment knob), and takes the full dtype names only (the flag also takes fp32, bf16, fp16).
 """
 
 from __future__ import annotations
@@ -42,6 +43,13 @@ from ftmetal.moe.slot_pools import (
 
 # Prefix reuse: radix (the hybrid radix on a model with linear attention) or naive (none).
 CacheTypeChoice = Literal["naive", "radix"]
+# What the GDN state pool stores the recurrent (SSM) state in; the kernels compute in fp32.
+MambaSsmCacheDtypeChoice = Literal["float32", "bfloat16", "float16"]
+MAMBA_SSM_CACHE_DTYPES: dict[MambaSsmCacheDtypeChoice, mx.Dtype] = {
+    "float32": mx.float32,
+    "bfloat16": mx.bfloat16,
+    "float16": mx.float16,
+}
 # How routed experts are served: fused keeps them resident, offload reads them into a slot
 # cache, auto picks fused when every expert fits the memory budget.
 MoeStrategyChoice = Literal["auto", "fused", "offload"]
@@ -140,6 +148,8 @@ class EngineConfig:
     # Linear state checkpoint cache of the hybrid radix cache, in slots on top of the running
     # requests' own, at least one conversation's two; None: kvcache.linear_state_pool's default.
     linear_state_checkpoints: int | None = None
+    # Storage dtype of the GDN recurrent state; the conv state stays in dtype.
+    mamba_ssm_cache_dtype: MambaSsmCacheDtypeChoice = "float32"
     # Window pool of the SWA radix cache, in sliding windows, at least what the running
     # requests and a prefill hold; None: kvcache.swa_pool's default, that floor and 8 more.
     swa_windows: int | None = None
@@ -189,6 +199,11 @@ class EngineConfig:
         if self.num_token_override is not None and self.num_page_override is not None:
             raise ValueError(
                 "num_token_override and num_page_override are exclusive: set at most one"
+            )
+        if self.mamba_ssm_cache_dtype not in MAMBA_SSM_CACHE_DTYPES:
+            raise ValueError(
+                f"mamba_ssm_cache_dtype must be one of {', '.join(MAMBA_SSM_CACHE_DTYPES)}, got "
+                f"{self.mamba_ssm_cache_dtype!r}"
             )
         if self.moe_cache_policy not in get_args(MoeCachePolicy):
             raise ValueError(f"moe_cache_policy must be lru or lrfu, got {self.moe_cache_policy!r}")
@@ -258,6 +273,10 @@ class EngineConfig:
         return parse_model_config(self.architecture, raw_config, quant)
 
     @property
+    def ssm_state_dtype(self) -> mx.Dtype:
+        return MAMBA_SSM_CACHE_DTYPES[self.mamba_ssm_cache_dtype]
+
+    @property
     def max_seq_len(self) -> int:
         if self.max_seq_len_override is not None:
             return self.max_seq_len_override
@@ -290,8 +309,10 @@ class EngineConfig:
 __all__ = [
     "DEFAULT_MOE_PREFILL_OVERLAP_MIN_TOKENS",
     "DEFAULT_RESERVED_CONTEXT_TOKENS",
+    "MAMBA_SSM_CACHE_DTYPES",
     "CacheTypeChoice",
     "EngineConfig",
+    "MambaSsmCacheDtypeChoice",
     "MoeStrategyChoice",
     "command_graph_from_env",
     "moe_pack_from_env",
