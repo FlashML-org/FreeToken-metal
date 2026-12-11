@@ -5,7 +5,7 @@ The parity oracle and bring-up backend: decode gathers every request's pages int
 padded [size, max_seqlen_k] window and masks the tail; prefill runs one SDPA per
 request over its cached prefix plus the fresh keys, causal or, for a window row (which
 starts at its oldest visible key), banded to the window, and with block ends also open to
-each image span's later keys.
+each image span's later keys. A step with a bias by distance runs attention/full/rel_bias.py.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from __future__ import annotations
 import mlx.core as mx
 
 from ftmetal.attention.full.common import FullAttnBackend, FullAttnMetadata
+from ftmetal.attention.full.rel_bias import attend_rel_bias
 from ftmetal.core import Batch
 
 
@@ -32,10 +33,23 @@ class FullAttnMLXBackend(FullAttnBackend):
         batch: Batch,
         metadata: FullAttnMetadata,
         sinks: mx.array | None = None,
+        rel_bias: mx.array | None = None,
     ) -> mx.array:
         k_cache = self.kvcache.k_cache(layer_id)
         v_cache = self.kvcache.v_cache(layer_id)
         num_tokens, num_heads, head_dim = q.shape
+        if rel_bias is not None:
+            return attend_rel_bias(
+                q,
+                rel_bias,
+                sinks,
+                k_cache,
+                v_cache,
+                metadata,
+                self.table_page_size,
+                self.scale,
+                self.sliding_window,
+            )
         if metadata.max_seqlen_q == 1:
             slots = self.token_slots(metadata)
             if num_tokens == 1:

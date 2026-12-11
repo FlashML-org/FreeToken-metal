@@ -22,6 +22,9 @@ class AttnType(str, Enum):
     LINEAR = "linear"
     # Full attention over the keys a block indexer selects (Qwen Sparse Attention).
     QSA = "qsa"
+    # No attention: the per-token rows of a model's window state, a pool the SWA radix cache
+    # keeps as one more, shorter window.
+    WINDOW_STATE = "window_state"
 
 
 class BaseAttnMetadata(ABC):

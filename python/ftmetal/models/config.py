@@ -81,6 +81,22 @@ class SlotStateSpec:
 
 
 @dataclass(frozen=True, kw_only=True)
+class WindowStateSpec:
+    """Per-token rows a resume needs for the last window tokens, kept beside the
+    sliding-window K/V (FreeToken's WindowStateSpec): per layer id one [rows, width] array for
+    each part, in the engine dtype (FreeToken keeps the parts side by side in one row, in a
+    dtype of the spec's). A token's row is reached from its full KV slot, and the SWA radix
+    cache keeps it as one more, shorter window; the owner writes the row of each token it
+    computes and reads those of the window tokens before it."""
+
+    name: str
+    # (name, width) of each part of a token's row.
+    parts: tuple[tuple[str, int], ...]
+    layer_ids: tuple[int, ...]
+    window: int
+
+
+@dataclass(frozen=True, kw_only=True)
 class KVCacheGroupSpec:
     """The storage view of one attention group: all its pool needs to size and allocate."""
 
@@ -109,6 +125,11 @@ class KVCacheGroupSpec:
     state_dtype: mx.Dtype = mx.float32
     # Per-slot states of the model's own, once per slot (LINEAR).
     slot_states: tuple[SlotStateSpec, ...] = ()
+    # The (name, width) parts of a window state's per-token row, per layer and in the engine
+    # dtype; sliding_window is the state's own window and outer_window the SWA group's, whose
+    # resume points its rows follow (WINDOW_STATE).
+    row_parts: tuple[tuple[str, int], ...] = ()
+    outer_window: int | None = None
 
     @property
     def num_layers(self) -> int:
@@ -120,6 +141,10 @@ class KVCacheGroupSpec:
         per_layer = (2 * self.num_kv_heads * self.head_dim + self.index_head_dim) * dtype.size
         rope_bytes = 3 * mx.int32.size if self.has_rope_positions else 0
         return per_layer * self.num_layers + rope_bytes
+
+    def row_bytes(self, dtype: mx.Dtype) -> int:
+        """A window state's bytes per token row over the group's layers; 0 without one."""
+        return sum(width for _, width in self.row_parts) * dtype.size * self.num_layers
 
     def slot_bytes(self, dtype: mx.Dtype) -> int:
         """Conv, recurrent and model state bytes per slot over the group's layers; 0 for paged
@@ -249,6 +274,15 @@ class ModelConfig:
     # The checkpoint's vision_config section, None when this process builds no tower.
     vision_config: dict[str, object] | None = None
     image_token_id: int | None = None
+    # Rows the model keeps per token for a short window of its own (at most one state).
+    window_states: tuple[WindowStateSpec, ...] = ()
+    # The checkpoint's text section as stored, for a family whose layers read hyperparameters
+    # the fields above do not name (inkling2's loop, clips and softcaps); None otherwise.
+    text_config: dict[str, object] | None = None
+    # The MoE layer of each MoE call of one forward, when it is not each layer once in order
+    # (a looped model runs some layers several times); (): ascending. FreeToken's field: the
+    # offload cache counts and reads ahead in this order.
+    moe_layer_order: tuple[int, ...] = ()
     # Set by the engine before it builds the model; the checkpoint does not say.
     moe_strategy: MoeStrategy = "fused"
     # Set with moe_strategy: routed gate and up apart in every layer, under offload when the
@@ -375,6 +409,20 @@ class ModelConfig:
                     slot_states=group.slot_states,
                 )
             specs.append(spec)
+        for state in self.window_states:
+            swa_group = self.swa_attention_group()
+            if swa_group is None:
+                raise ValueError(f"window state {state.name} needs a sliding-window group")
+            specs.append(
+                KVCacheGroupSpec(
+                    name=state.name,
+                    attn_type=AttnType.WINDOW_STATE,
+                    layer_ids=state.layer_ids,
+                    sliding_window=state.window,
+                    row_parts=state.parts,
+                    outer_window=swa_group.sliding_window,
+                )
+            )
         assert len({spec.attn_type for spec in specs}) == len(specs), "one group per attention type"
         return tuple(specs)
 
@@ -408,6 +456,7 @@ __all__ = [
     "RotaryConfig",
     "SWAAttentionGroupConfig",
     "SlotStateSpec",
+    "WindowStateSpec",
     "mrope_layout_from_rope_params",
     "mrope_section_from_rope_params",
     "scheme_of",

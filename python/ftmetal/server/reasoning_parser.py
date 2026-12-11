@@ -949,6 +949,190 @@ class MuseGlimmerReasoningParser(BaseReasoningParser):
         )
 
 
+INKLING_HEADER = "<|message_model|>"
+INKLING_END = "<|end_message|>"
+INKLING_EOS = "<|content_model_end_sampling|>"
+INKLING_TOOL_JSON = "<|content_invoke_tool_json|>"
+# content markers -> where their body goes
+INKLING_KINDS = {
+    "<|content_thinking|>": "reasoning",
+    "<|content_text|>": "content",
+    "<|content_tool_error|>": "content",
+    "<|content_invoke_tool_text|>": "content",
+    INKLING_TOOL_JSON: "tool",
+}
+INKLING_TOKENS = (INKLING_HEADER, INKLING_END, INKLING_EOS, *INKLING_KINDS)
+# what follows the end token of a segment, when anything does
+INKLING_NEXT = (INKLING_HEADER, INKLING_EOS)
+# longest tool name a <|message_model|> header may carry before its content marker
+INKLING_HEADER_SPAN = 256
+
+
+def _inkling_hold_len(text: str) -> int:
+    """Length of the longest suffix of ``text`` that is a proper prefix of an Inkling marker."""
+    best = 0
+    for tok in INKLING_TOKENS:
+        for k in range(min(len(tok) - 1, len(text)), best, -1):
+            if text.endswith(tok[:k]):
+                best = k
+                break
+    return best
+
+
+def inkling_json_string_state(text: str, state: int = 0) -> int:
+    """Where JSON ``text`` ends, entered in ``state``: 0 outside a string, 1 inside one, 2 inside
+    one after a backslash."""
+    for ch in text:
+        if state == 2:
+            state = 1
+        elif state == 1 and ch == "\\":
+            state = 2
+        elif ch == '"':
+            state = 1 - state
+    return state
+
+
+def _earliest(text: str, tokens) -> tuple[int, str | None]:
+    best = (len(text), None)
+    for tok in tokens:
+        pos = text.find(tok)
+        if pos != -1 and pos < best[0]:
+            best = (pos, tok)
+    return best
+
+
+class Inkling2ReasoningParser(BaseReasoningParser):
+    """Reasoning parser for Inkling 2's message segments.
+
+    The model writes its turn as segments
+    ``<|message_model|>[name]<|content_KIND|>body<|end_message|>`` and ends it with
+    ``<|content_model_end_sampling|>``. ``thinking`` bodies are reasoning;
+    ``text`` / ``tool_error`` / ``invoke_tool_text`` bodies are content, unwrapped; an
+    ``invoke_tool_json`` segment is handed to ``Inkling2Detector`` as
+    ``<|content_invoke_tool_json|>body<|end_message|>`` (its header only repeats the tool
+    name the JSON carries). Text outside any segment is content. Streaming consumes the
+    buffer as it emits, holding back only a suffix that could still grow into a marker.
+    """
+
+    def __init__(self, force_reasoning: bool = False, stream_reasoning: bool = True) -> None:
+        super().__init__(
+            think_start_token="",
+            think_end_token="",
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+        )
+        self._mode = (
+            "seek"  # "seek" (between segments) | "header" (after <|message_model|>) | "body"
+        )
+        self._kind = "content"
+        self._buffer = ""
+        self._json_state = 0  # inkling_json_string_state of the tool body emitted so far
+
+    def detect_and_parse(self, text: str) -> ReasoningParseResult:
+        clone = type(self)()
+        first = clone.parse_streaming_increment(text)
+        rest = clone.flush()
+        return ReasoningParseResult(
+            reasoning_text=first.reasoning_text + rest.reasoning_text,
+            normal_text=first.normal_text + rest.normal_text,
+        )
+
+    def parse_streaming_increment(self, new_text: str) -> ReasoningParseResult:
+        self._buffer += new_text
+        return self._drain(final=False)
+
+    def flush(self) -> ReasoningParseResult:
+        return self._drain(final=True)
+
+    def _drain(self, *, final: bool) -> ReasoningParseResult:
+        reasoning: list[str] = []
+        content: list[str] = []
+
+        def emit(kind: str, piece: str) -> None:
+            if piece:
+                (reasoning if kind == "reasoning" else content).append(piece)
+
+        def begin_body(marker: str) -> None:
+            self._kind = INKLING_KINDS[marker]
+            self._mode = "body"
+            if self._kind == "tool":
+                content.append(INKLING_TOOL_JSON)
+                self._json_state = 0
+
+        while self._buffer:
+            buf = self._buffer
+            if self._mode == "seek":
+                pos, tok = _earliest(buf, INKLING_TOKENS)
+                if tok is None:
+                    hold = 0 if final else _inkling_hold_len(buf)
+                    emit("content", buf[: len(buf) - hold])
+                    self._buffer = buf[len(buf) - hold :]
+                    break
+                emit("content", buf[:pos])
+                self._buffer = buf[pos + len(tok) :]
+                if tok == INKLING_HEADER:
+                    self._mode = "header"
+                elif tok in INKLING_KINDS:
+                    begin_body(tok)
+                continue
+            if self._mode == "header":
+                pos, tok = _earliest(buf, INKLING_TOKENS)
+                if tok in INKLING_KINDS and pos <= INKLING_HEADER_SPAN:
+                    self._buffer = buf[pos + len(tok) :]
+                    begin_body(tok)
+                    continue
+                if tok is not None or len(buf) > INKLING_HEADER_SPAN or final:
+                    # not a header after all: what followed <|message_model|> is content
+                    self._mode = "seek"
+                    continue
+                break
+            # body
+            pos, tok = _earliest(buf, (INKLING_END, INKLING_EOS, INKLING_HEADER))
+            if tok is not None and self._kind == "tool":
+                state = inkling_json_string_state(buf[:pos], self._json_state)
+                follows = buf[pos + len(tok) :]
+                # inside one of the call's JSON strings the end token ends the segment only
+                # where a new segment or the end of the turn follows it (the JSON is broken)
+                ends_segment = tok == INKLING_END and (
+                    follows.startswith(INKLING_NEXT) if follows else final
+                )
+                if state and not ends_segment:
+                    undecided = any(nxt.startswith(follows) for nxt in INKLING_NEXT)
+                    if tok == INKLING_END and not final and undecided:
+                        # what follows the end token is not out yet
+                        emit("tool", buf[:pos])
+                        self._json_state = state
+                        self._buffer = buf[pos:]
+                        break
+                    # the string's text: the end token escaped, as the tool parser scans for it
+                    spelled = "\\u003c" + tok[1:] if tok == INKLING_END else tok
+                    emit("tool", buf[:pos] + spelled)
+                    self._json_state = 1
+                    self._buffer = follows
+                    continue
+            if tok is None:
+                hold = 0 if final else _inkling_hold_len(buf)
+                emit(self._kind, buf[: len(buf) - hold])
+                if self._kind == "tool":
+                    self._json_state = inkling_json_string_state(
+                        buf[: len(buf) - hold], self._json_state
+                    )
+                self._buffer = buf[len(buf) - hold :]
+                break
+            emit(self._kind, buf[:pos])
+            if self._kind == "tool":
+                content.append(INKLING_END)
+            self._buffer = buf[pos + len(INKLING_END) :] if tok == INKLING_END else buf[pos:]
+            self._mode = "seek"
+        if final and self._mode == "body" and self._kind == "tool":
+            # a tool segment the generation left open still closes for the tool parser, unless
+            # it broke off inside a string, where the tool parser would read the token as text
+            if self._json_state == 0:
+                content.append(INKLING_END)
+            self._mode = "seek"
+        return ReasoningParseResult(reasoning_text="".join(reasoning), normal_text="".join(content))
+
+
 class ReasoningParser:
     """Wraps a reasoning detector for streaming and non-streaming use."""
 
@@ -963,6 +1147,7 @@ class ReasoningParser:
         "minimax_m3": MiniMaxM3ReasoningParser,
         "muse_glimmer": MuseGlimmerReasoningParser,
         "gemma4": GemmaThoughtReasoningParser,
+        "inkling2": Inkling2ReasoningParser,
     }
 
     def __init__(

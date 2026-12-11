@@ -12,7 +12,9 @@ per-length metadata's results. Sliding-window attention runs on a window pool wh
 back only the keys a step's windows reach; every other full slot maps to the sentinel,
 which holds huge keys and values like every unused window slot, and the reference attends
 over the whole row under the window mask. Learned sinks join each softmax's denominator, in decode
-and prefill, full and windowed, against the reference and the MLX backend.
+and prefill, full and windowed, against the reference and the MLX backend. A decode step with a
+bias by distance and a sink per request (Inkling 2) is checked the same way, with tables shorter
+than, as long as and longer than the rows, and so is a prefill with a bias and a sink per query.
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ SPARE_PAGES = 5
 UNREAD_VALUE = 1e3
 # Sinks about the size of the scores of normal q and k at scale D ** -0.5.
 SINK_SCALE = 2.0
+REL_BIAS_SCALE = 2.0
 # Worst |error| over a row relative to the row's largest |value|, against the fp32
 # reference (one bf16 ulp); in decode the MLX backend's own rounding doubles it.
 TOLERANCE = {mx.bfloat16: 2**-7, mx.float32: 1e-5}
@@ -47,16 +50,18 @@ TOLERANCE = {mx.bfloat16: 2**-7, mx.float32: 1e-5}
 # reference, where flash-prefill stays within one ulp).
 PREFILL_MLX_TOLERANCE = {mx.bfloat16: 2**-5, mx.float32: 2e-5}
 # A replayed graph's page-table width (the engine's default context), and its batches:
-# keys per request and the dummy rows that pad the batch to its graph's size.
+# keys per request, the dummy rows that pad the batch to its graph's size, and the extent of a
+# bias by distance with a sink per request (0 for neither; two head groups per kv head here).
 REPLAY_MAX_SEQ_LEN = 262144
 REPLAY_BATCHES = [
-    ([64], 0),
-    ([300], 0),
-    ([2048], 0),
-    ([8192], 0),
-    ([32768], 0),
-    ([5, 300, 32768, 2049], 0),
-    ([2049, 7, 300], 1),
+    ([64], 0, 0),
+    ([300], 0, 0),
+    ([2048], 0, 0),
+    ([8192], 0, 0),
+    ([32768], 0, 0),
+    ([5, 300, 32768, 2049], 0, 0),
+    ([2049, 7, 300], 1, 0),
+    ([5, 300, 32768, 2049], 1, 1024),
 ]
 WINDOW_FULL_SLOTS = 16384
 
@@ -73,20 +78,31 @@ class Case:
     dtype: mx.Dtype = mx.bfloat16
     window: int | None = None
     has_sinks: bool = False
+    # A bias table of this many distances and a sink row per query; 0 for neither.
+    rel_extent: int = 0
 
     def __str__(self) -> str:
         lens = "+".join(f"{c}:{e}" for c, e in zip(self.cached_lens, self.extend_lens))
         label = f"{lens}-D{self.head_dim}-heads{self.num_heads}:{self.num_kv_heads}"
         label += "-bf16" if self.dtype == mx.bfloat16 else "-fp32"
         label += "-sinks" if self.has_sinks else ""
+        label += f"-rel{self.rel_extent}" if self.rel_extent else ""
         return label if self.window is None else f"{label}-W{self.window}"
 
     def attn_spec(self) -> AttentionSpec | None:
-        if not self.has_sinks:
+        if self.rel_extent:
+            num_tokens = sum(self.extend_lens)
+            sinks = SINK_SCALE * mx.random.normal((num_tokens, self.num_heads))
+            rel_bias = REL_BIAS_SCALE * mx.random.normal(
+                (num_tokens, self.num_heads, self.rel_extent)
+            )
+            return AttentionSpec(sinks=sinks.astype(self.dtype), rel_bias=rel_bias)
+        elif self.has_sinks:
+            return AttentionSpec(
+                sinks=(SINK_SCALE * mx.random.normal((self.num_heads,))).astype(self.dtype)
+            )
+        else:
             return None
-        return AttentionSpec(
-            sinks=(SINK_SCALE * mx.random.normal((self.num_heads,))).astype(self.dtype)
-        )
 
 
 def decode_lens(seq_lens: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -134,6 +150,16 @@ FULL_CASES = [
     Case(*EIGHT, 128, num_heads=32, num_kv_heads=4, has_sinks=True),
     Case(*ONE_LONG, 128, num_heads=32, num_kv_heads=4, dtype=mx.float32, has_sinks=True),
     Case((0, 2049, 7), (100, 33, 1), 128, num_heads=32, num_kv_heads=4, has_sinks=True),
+    # A bias by distance and a sink per request at Inkling 2's shape (Hq 24, Hkv 8, D 128):
+    # rows around the table's extent, and a table ending inside a partition.
+    Case(*EIGHT, 128, num_heads=24, num_kv_heads=8, rel_extent=1024),
+    Case(*ONE_LONG, 128, num_heads=24, num_kv_heads=8, dtype=mx.float32, rel_extent=700),
+    # The same in prefill: unequal requests (three partitions by the rule), a chunk after a
+    # prefix longer than the table (its first key blocks add no bias), and a long chunk after a
+    # long prefix.
+    Case((0, 2049, 7), (100, 33, 1), 128, num_heads=24, num_kv_heads=8, rel_extent=1024),
+    Case((300,), (40,), 128, num_heads=24, num_kv_heads=8, dtype=mx.float32, rel_extent=64),
+    Case((2048,), (2048,), 128, num_heads=24, num_kv_heads=8, rel_extent=1024),
 ]
 # Gemma4's window layers: D 256, 16 query heads over 8 kv heads.
 WINDOW_CASES = [
@@ -151,6 +177,15 @@ WINDOW_CASES = [
     # Learned sinks at Flint's window layers.
     Case(*AROUND_1024, 128, num_heads=32, num_kv_heads=4, window=513, has_sinks=True),
     Case(*ACROSS, 128, num_heads=32, num_kv_heads=4, window=513, has_sinks=True),
+    # Inkling 2's window layers: the bias table spans the window.
+    Case(*AROUND_1024, 128, num_heads=24, num_kv_heads=8, window=1024, rel_extent=1024),
+    Case(
+        *AROUND_SEVEN, 128, num_heads=24, num_kv_heads=8, dtype=mx.float32, window=7, rel_extent=7
+    ),
+    Case(*ACROSS, 128, num_heads=24, num_kv_heads=8, window=1024, rel_extent=1024),
+    Case(*FAR_TURN, 128, num_heads=24, num_kv_heads=8, dtype=mx.float32, window=7, rel_extent=7),
+    # A short turn far past the window: two partitions by the rule.
+    Case(*FAR_TURN, 128, num_heads=24, num_kv_heads=8, window=1024, rel_extent=1024),
 ]
 
 
@@ -296,17 +331,20 @@ def test_step_matches_reference_and_mlx_backend(case: Case) -> None:
     )
     attn_spec = case.attn_spec()
     sinks = None if attn_spec is None else attn_spec.sinks
+    rel_bias = None if attn_spec is None else attn_spec.rel_bias
     out = metal_backend.forward(q, k, v, 0, batch, attn_spec)
     # The MLX backend stores the same rows again, then reads the same pool.
     expected = mlx_backend.forward(q, k, v, 0, batch, attn_spec)
     pools = (kv_cache.k_cache(0), kv_cache.v_cache(0), metadata.page_table)
     scale = case.head_dim**-0.5
     if batch.is_decode:
-        reference = flash_decode_ref(q, *pools, metadata.seq_lens, PAGE_SIZE, scale, sinks)
+        reference = flash_decode_ref(
+            q, *pools, metadata.seq_lens, PAGE_SIZE, scale, sinks, rel_bias
+        )
         mlx_tolerance = 2 * TOLERANCE[case.dtype]
     else:
         reference = flash_prefill_ref(
-            q, *pools, extend_lens, cached_lens, PAGE_SIZE, scale, sinks=sinks
+            q, *pools, extend_lens, cached_lens, PAGE_SIZE, scale, sinks=sinks, rel_bias=rel_bias
         )
         mlx_tolerance = PREFILL_MLX_TOLERANCE[case.dtype]
     assert out.shape == q.shape and out.dtype == case.dtype
@@ -314,8 +352,10 @@ def test_step_matches_reference_and_mlx_backend(case: Case) -> None:
     assert max_row_error(out, expected) < mlx_tolerance
 
 
-@pytest.mark.parametrize(("seq_lens", "num_dummies"), REPLAY_BATCHES)
-def test_replay_metadata_matches_reference_and_eager(seq_lens: list[int], num_dummies: int) -> None:
+@pytest.mark.parametrize(("seq_lens", "num_dummies", "rel_extent"), REPLAY_BATCHES)
+def test_replay_metadata_matches_reference_and_eager(
+    seq_lens: list[int], num_dummies: int, rel_extent: int
+) -> None:
     num_heads, num_kv_heads, head_dim = 16, 2, 256
     size = len(seq_lens)
     config = attention_config(num_heads, num_kv_heads, head_dim)
@@ -327,16 +367,22 @@ def test_replay_metadata_matches_reference_and_eager(seq_lens: list[int], num_du
     backend = FullAttnMetalBackend(config, spec, kv_cache, page_table, PAGE_SIZE)
     padded_size = size + num_dummies
     q, k, v = new_tokens(padded_size, num_heads, num_kv_heads, head_dim, mx.bfloat16)
+    sinks = rel_bias = eager_spec = replay_spec = None
+    if rel_extent:
+        sinks = (SINK_SCALE * mx.random.normal((padded_size, num_heads))).astype(mx.bfloat16)
+        rel_bias = REL_BIAS_SCALE * mx.random.normal((padded_size, num_heads, rel_extent))
+        eager_spec = AttentionSpec(sinks=sinks[:size], rel_bias=rel_bias[:size])
+        replay_spec = AttentionSpec(sinks=sinks, rel_bias=rel_bias)
 
     backend.prepare_metadata(batch)
     metadata = batch.attn_metadata[AttnType.FULL]
     assert isinstance(metadata, MetalAttnMetadata)
-    eager = backend.forward(q[:size], k[:size], v[:size], 0, batch)
+    eager = backend.forward(q[:size], k[:size], v[:size], 0, batch, eager_spec)
     backend.init_capture_graph(REPLAY_MAX_SEQ_LEN, [padded_size])
     batch.padded_reqs = batch.reqs + [dummy_req(size)] * num_dummies
     backend.prepare_metadata(batch)
     backend.prepare_for_replay(batch)
-    replayed = backend.forward(q, k, v, 0, batch)[:size]
+    replayed = backend.forward(q, k, v, 0, batch, replay_spec)[:size]
     reference = flash_decode_ref(
         q[:size],
         kv_cache.k_cache(0),
@@ -345,6 +391,8 @@ def test_replay_metadata_matches_reference_and_eager(seq_lens: list[int], num_du
         metadata.seq_lens,
         PAGE_SIZE,
         config.head_dim**-0.5,
+        None if sinks is None else sinks[:size],
+        None if rel_bias is None else rel_bias[:size],
     )
     assert max_row_error(replayed, reference) < TOLERANCE[mx.bfloat16]
     if num_dummies == 0:
@@ -412,6 +460,7 @@ def window_reference(
     extend_lens: list[int],
     scale: float,
     sinks: mx.array | None = None,
+    rel_bias: mx.array | None = None,
 ) -> mx.array:
     """fp32 attention over each request's whole row of window slots (the sentinel before
     its window start) under the absolute-position window mask."""
@@ -433,6 +482,7 @@ def window_reference(
         scale,
         pool.sliding_window,
         sinks=sinks,
+        rel_bias=rel_bias,
     )
 
 
@@ -472,10 +522,13 @@ def test_window_step_matches_reference_and_mlx_backend(case: Case) -> None:
     )
     attn_spec = case.attn_spec()
     sinks = None if attn_spec is None else attn_spec.sinks
+    rel_bias = None if attn_spec is None else attn_spec.rel_bias
     out = metal_backend.forward(q, k, v, 0, batch, attn_spec)
     expected = mlx_backend.forward(q, k, v, 0, batch, attn_spec)
     scale = case.head_dim**-0.5
-    reference = window_reference(q, pool, page_table, cached_lens, extend_lens, scale, sinks)
+    reference = window_reference(
+        q, pool, page_table, cached_lens, extend_lens, scale, sinks, rel_bias
+    )
     assert out.shape == q.shape and out.dtype == case.dtype
     assert max_row_error(out, reference) < TOLERANCE[case.dtype]
     assert max_row_error(out, expected) < PREFILL_MLX_TOLERANCE[case.dtype]

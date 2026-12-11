@@ -49,6 +49,7 @@ from ftmetal.effort import (
     probe_effort_profile,
     probe_thinking_profile,
     quantize_effort,
+    thinking_off_kwargs,
 )
 from ftmetal.inline_system import (
     has_inline_system,
@@ -211,6 +212,8 @@ class TokenizeManager:
         if isinstance(msg.text, str):
             return msg.text
         kwargs = self.sanitize_effort(msg.chat_template_kwargs)
+        if kwargs.get("enable_thinking") is False:
+            kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
         messages = msg.text
         policy = msg.inline_system_policy
         if policy is not None and policy not in ("auto", "preserve", "fold"):

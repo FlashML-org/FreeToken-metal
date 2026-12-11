@@ -4,7 +4,8 @@ arrays in the one order a CommandGraph capture and its replays take them.
 Port of FreeToken kvcache/__init__.py (resolve_pool_class, create_kv_pool). Divergences:
 every KVCacheGroupSpec gets its own pool, looked up by AttnType in POOL_FAMILIES, so the
 GDN state pool is one of them instead of one KV family per model plus a LinearStatePool
-the engine builds, and FreeToken's HybridSWAKVCache is the FULL pool plus the SWA one;
+the engine builds, and FreeToken's HybridSWAKVCache is the FULL pool, the SWA one and a
+window state's;
 the "+1 dummy page" is the paged pool's own from_spec rule; the prefix caches are built
 by the scheduler, not registered here.
 """
@@ -19,6 +20,7 @@ from ftmetal.kvcache.linear_state_pool import LinearStatePool
 from ftmetal.kvcache.mha_pool import MHAKVCache
 from ftmetal.kvcache.qsa_pool import QSAKVCache
 from ftmetal.kvcache.swa_pool import SWAKVCache
+from ftmetal.kvcache.window_state_pool import WindowStatePool
 from ftmetal.models.config import KVCacheGroupSpec
 
 POOL_FAMILIES: dict[AttnType, type[BasePool]] = {
@@ -26,6 +28,7 @@ POOL_FAMILIES: dict[AttnType, type[BasePool]] = {
     AttnType.SWA: SWAKVCache,
     AttnType.LINEAR: LinearStatePool,
     AttnType.QSA: QSAKVCache,
+    AttnType.WINDOW_STATE: WindowStatePool,
 }
 
 

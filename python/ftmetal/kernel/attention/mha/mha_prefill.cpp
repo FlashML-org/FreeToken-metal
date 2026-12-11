@@ -50,6 +50,7 @@ mx::array make_flash_prefill(
     int qsa_block_size,
     const std::vector<mx::array>& qsa_lists,
     const std::optional<mx::array>& sinks,
+    const std::optional<mx::array>& rel_bias,
     mx::StreamOrDevice s) {
   if (q.ndim() != 3 || k_cache.ndim() != 3 || v_cache.ndim() != 3 || page_table.ndim() != 2 ||
       tiles.ndim() != 2 || tiles.shape(1) != 4) {
@@ -110,9 +111,23 @@ mx::array make_flash_prefill(
        block_ends->dtype() != mx::int32)) {
     throw std::invalid_argument("ftmetal mha_prefill: block_ends must be int32 [num_tokens]");
   }
-  if (sinks &&
-      (sinks->ndim() != 1 || sinks->shape(0) != num_heads || sinks->dtype() != q.dtype())) {
-    throw std::invalid_argument("ftmetal mha_prefill: sinks must be [Hq] in q's dtype");
+  int sinks_mode = 0;
+  if (sinks) {
+    bool per_head = sinks->ndim() == 1 && sinks->shape(0) == num_heads;
+    bool per_token =
+        sinks->ndim() == 2 && sinks->shape(0) == q.shape(0) && sinks->shape(1) == num_heads;
+    if (!(per_head || per_token) || sinks->dtype() != q.dtype()) {
+      throw std::invalid_argument(
+          "ftmetal mha_prefill: sinks must be [Hq] or [num_tokens, Hq] in q's dtype");
+    }
+    sinks_mode = per_head ? 1 : 2;
+  }
+  if (rel_bias &&
+      (rel_bias->ndim() != 3 || rel_bias->shape(0) != q.shape(0) ||
+       rel_bias->shape(1) != num_heads || rel_bias->shape(2) < 1 ||
+       rel_bias->dtype() != mx::float32)) {
+    throw std::invalid_argument(
+        "ftmetal mha_prefill: rel_bias must be [num_tokens, Hq, extent] fp32");
   }
   auto stream = mx::to_stream(s);
   FlashPrefillConfig config{
@@ -131,7 +146,8 @@ mx::array make_flash_prefill(
       scale,
       block_ends.has_value(),
       qsa_block_size,
-      sinks.has_value()};
+      sinks_mode,
+      rel_bias.has_value()};
   auto inputs = paged_attention_inputs(q, k_cache, v_cache, page_table, tiles, stream);
   if (block_ends) {
     inputs.push_back(mx::contiguous(*block_ends, false, stream));
@@ -141,6 +157,9 @@ mx::array make_flash_prefill(
   }
   if (sinks) {
     inputs.push_back(mx::contiguous(*sinks, false, stream));
+  }
+  if (rel_bias) {
+    inputs.push_back(mx::contiguous(*rel_bias, false, stream));
   }
   return mx::array(
       q.shape(), q.dtype(), std::make_shared<FlashPrefill>(stream, config), std::move(inputs));
@@ -166,6 +185,7 @@ mx::array flash_prefill(
     float scale,
     const std::optional<mx::array>& block_ends,
     const std::optional<mx::array>& sinks,
+    const std::optional<mx::array>& rel_bias,
     mx::StreamOrDevice s) {
   return make_flash_prefill(
       q,
@@ -187,6 +207,7 @@ mx::array flash_prefill(
       0,
       {},
       sinks,
+      rel_bias,
       s);
 }
 
@@ -238,6 +259,7 @@ mx::array flash_prefill_qsa(
       qsa_block_size,
       {qsa_blocks, qsa_counts, qsa_bits},
       std::nullopt,
+      std::nullopt,
       s);
 }
 
@@ -274,7 +296,8 @@ void FlashPrefill::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx
       std::to_string(c.sliding_window) + (c.mpp ? "_mpp" : "_simdgroup") +
       (c.has_block_ends ? "_blocks" : "") +
       (c.qsa_block_size > 0 ? "_qsa" + std::to_string(c.qsa_block_size) : "") +
-      (c.has_sinks ? "_sinks" : "");
+      (c.sinks_mode > 0 ? "_sinks" + std::to_string(c.sinks_mode) : "") +
+      (c.has_rel_bias ? "_relbias" : "");
 
   auto s = stream();
   auto& d = mx::metal::device(s.device);
@@ -294,7 +317,8 @@ void FlashPrefill::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx
     replace_all(source, "{{MMA}}", c.mpp ? "MMA_MPP" : "MMA_SIMDGROUP");
     replace_all(source, "{{BLOCKS}}", c.has_block_ends ? "1" : "0");
     replace_all(source, "{{QSA}}", std::to_string(c.qsa_block_size));
-    replace_all(source, "{{SINKS}}", c.has_sinks ? "1" : "0");
+    replace_all(source, "{{SINKS}}", std::to_string(c.sinks_mode));
+    replace_all(source, "{{REL_BIAS}}", c.has_rel_bias ? "1" : "0");
     return source;
   });
 
@@ -314,7 +338,14 @@ void FlashPrefill::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx
       encoder.set_bytes(static_cast<int>(inputs[5].shape(1)), 13);
       encoder.set_bytes(static_cast<int>(inputs[7].shape(1)), 14);
     }
+    if (c.has_rel_bias) {
+      // The last input, after the sinks.
+      encoder.set_input_array(inputs.back(), 16);
+      encoder.set_bytes(static_cast<int>(inputs.back().shape(2)), 17);
+    }
   };
+  // The sinks precede the bias table at the end of the inputs.
+  const auto& sinks = inputs[inputs.size() - (c.has_rel_bias ? 2 : 1)];
   if (c.num_partitions == 1) {
     encoder.set_compute_pipeline_state(d.get_kernel("mha_prefill", library));
     for (int i = 0; i < 5; ++i) {
@@ -324,8 +355,8 @@ void FlashPrefill::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx
     encoder.set_bytes(max_pages, 7);
     encoder.set_bytes(scale_log2e, 8);
     set_mask_inputs();
-    if (c.has_sinks) {
-      encoder.set_input_array(inputs.back(), 15);
+    if (c.sinks_mode > 0) {
+      encoder.set_input_array(sinks, 15);
     }
     encoder.dispatch_threadgroups(MTL::Size(num_tiles, c.num_kv_heads, 1), tile_group);
     return;
@@ -351,8 +382,8 @@ void FlashPrefill::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx
   encoder.set_input_array(inputs[4], 2);
   encoder.set_output_array(out, 3);
   encoder.set_bytes(c.num_partitions, 4);
-  if (c.has_sinks) {
-    encoder.set_input_array(inputs.back(), 5);
+  if (c.sinks_mode > 0) {
+    encoder.set_input_array(sinks, 5);
   }
   encoder.dispatch_threadgroups(
       MTL::Size(rows, c.num_kv_heads, num_tiles), MTL::Size(SIMD_WIDTH, 1, 1));

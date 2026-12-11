@@ -183,6 +183,7 @@ def flash_prefill(
     mma: MhaPrefillMma | None = None,
     block_ends: mx.array | None = None,
     sinks: mx.array | None = None,
+    rel_bias: mx.array | None = None,
 ) -> mx.array:
     """Causal attention of each request's queries over its paged keys.
 
@@ -193,7 +194,9 @@ def flash_prefill(
     from each page-table row's first key. block_ends int32 [T], when given, also shows a
     query the keys before its entry (the end of its image span, at most its request's key
     count; 0 for text), the window still applying. sinks [Hq] in q's dtype, when given, add each
-    query head's learned logit to the softmax's denominator, unscaled. mma picks the GEMMs
+    query head's learned logit to the softmax's denominator, unscaled; [T, Hq] gives each query
+    its own. rel_bias [T, Hq, extent] fp32, when given, adds rel_bias[t, h, d] to query t's
+    logit of the key d positions before it, unscaled, for d < extent. mma picks the GEMMs
     (default_mma when None). Returns [T, Hq, D].
     """
     num_heads, head_dim = q.shape[1:]
@@ -220,6 +223,7 @@ def flash_prefill(
         scale,
         block_ends,
         sinks,
+        rel_bias,
     )
 
 

@@ -137,17 +137,26 @@ def gdn_prefill_inputs_ref(
 
 
 def moe_topk_ref(
-    gates: mx.array, top_k: int, norm_topk_prob: bool, sigmoid: bool = False
+    gates: mx.array,
+    top_k: int,
+    norm_topk_prob: bool,
+    sigmoid: bool = False,
+    selection_bias: mx.array | None = None,
+    norm_eps: float = 0.0,
+    weight_scale: float = 1.0,
 ) -> tuple[mx.array, mx.array]:
-    """The ops path of the router: fp32 softmax or sigmoid, argpartition, renormalized weights."""
+    """The ops path of the router: fp32 softmax or sigmoid, argpartition (of the scores plus the
+    selection bias, when given), renormalized weights."""
     if sigmoid:
         scores = mx.sigmoid(gates.astype(mx.float32))
     else:
         scores = mx.softmax(gates, axis=-1, precise=True)
-    topk_ids = mx.argpartition(scores, kth=-top_k, axis=-1)[..., -top_k:]
+    ranked = scores if selection_bias is None else scores + selection_bias.astype(mx.float32)
+    topk_ids = mx.argpartition(ranked, kth=-top_k, axis=-1)[..., -top_k:]
     topk_weights = mx.take_along_axis(scores, topk_ids, axis=-1)
     if norm_topk_prob:
-        topk_weights = topk_weights / topk_weights.sum(axis=-1, keepdims=True)
+        total = topk_weights.sum(axis=-1, keepdims=True) + norm_eps
+        topk_weights = topk_weights / total * weight_scale
     return topk_ids.astype(mx.int32), topk_weights
 
 
@@ -208,9 +217,12 @@ def flash_decode_ref(
     page_size: int,
     scale: float,
     sinks: mx.array | None = None,
+    rel_bias: mx.array | None = None,
 ) -> mx.array:
     """fp32 attention of q [B, Hq, D] over each request's first seq_lens[b] paged keys; sinks
-    [Hq] add each head's logit to the softmax's denominator."""
+    [Hq], or each request's [B, Hq], add each head's logit to the softmax's denominator;
+    rel_bias [B, Hq, extent] adds rel_bias[b, h, d] to the logit of the key d tokens before the
+    query, the last key, for d < extent."""
     group = q.shape[1] // k_cache.shape[1]
     offsets = mx.arange(page_size, dtype=mx.int32)
     outputs = []
@@ -219,10 +231,17 @@ def flash_decode_ref(
         keys = mx.repeat(k_cache[slots].astype(mx.float32), group, axis=1)
         values = mx.repeat(v_cache[slots].astype(mx.float32), group, axis=1)
         scores = mx.einsum("hd,lhd->hl", q[i].astype(mx.float32), keys) * scale
+        if rel_bias is not None:
+            # Key t sits seq_len - 1 - t tokens before the query: the table's head, reversed.
+            reach = min(seq_len, rel_bias.shape[-1])
+            near = rel_bias[i, :, :reach][:, ::-1].astype(mx.float32)
+            far = mx.zeros((scores.shape[0], seq_len - reach))
+            scores = scores + mx.concatenate([far, near], axis=-1)
         if sinks is None:
             probs = mx.softmax(scores, axis=-1)
         else:
-            sink_scores = sinks.astype(mx.float32)[:, None]
+            sink_row = sinks[i] if sinks.ndim == 2 else sinks
+            sink_scores = sink_row.astype(mx.float32)[:, None]
             probs = mx.softmax(mx.concatenate([sink_scores, scores], axis=-1), axis=-1)[:, 1:]
         outputs.append(mx.einsum("hl,lhd->hd", probs, values))
     return mx.stack(outputs)
@@ -240,11 +259,29 @@ def flash_prefill_ref(
     sliding_window: int | None = None,
     block_ends: list[int] | None = None,
     sinks: mx.array | None = None,
+    rel_bias: mx.array | None = None,
 ) -> mx.array:
     """fp32 SDPA of each request's queries in q [T, Hq, D] over its paged keys, causal from
     its cached prefix, also seeing the keys before its block_ends entry when given, and,
     with a sliding window W, limited to keys past p - W; sinks [Hq] add each head's logit to the
-    softmax's denominator; at most PREFILL_REF_QUERY_ROWS queries per call bound the scores."""
+    softmax's denominator; at most PREFILL_REF_QUERY_ROWS queries per call bound the scores.
+    rel_bias [T, Hq, extent] adds rel_bias[t, h, d] to query t's logit of the key d positions
+    before it for d < extent, with sinks [T, Hq] each query's own: a softmax written out."""
+    if rel_bias is not None:
+        assert block_ends is None
+        return biased_prefill_ref(
+            q,
+            k_cache,
+            v_cache,
+            page_table,
+            extend_lens,
+            cached_lens,
+            page_size,
+            scale,
+            sliding_window,
+            sinks,
+            rel_bias,
+        )
     offsets = mx.arange(page_size, dtype=mx.int32)
     outputs = []
     row = 0
@@ -283,6 +320,51 @@ def flash_prefill_ref(
             outputs.append(out[0].transpose(1, 0, 2))
         row += extend_len
     return mx.concatenate(outputs)
+
+
+def biased_prefill_ref(
+    q: mx.array,
+    k_cache: mx.array,
+    v_cache: mx.array,
+    page_table: mx.array,
+    extend_lens: list[int],
+    cached_lens: list[int],
+    page_size: int,
+    scale: float,
+    sliding_window: int | None,
+    sinks: mx.array | None,
+    rel_bias: mx.array,
+) -> mx.array:
+    """flash_prefill_ref with a bias by distance, one query at a time."""
+    group = q.shape[1] // k_cache.shape[1]
+    extent = rel_bias.shape[-1]
+    offsets = mx.arange(page_size, dtype=mx.int32)
+    outputs = []
+    row = 0
+    for i, (extend_len, cached_len) in enumerate(zip(extend_lens, cached_lens)):
+        slots = (page_table[i][:, None] * page_size + offsets).reshape(-1)
+        slots = slots[: cached_len + extend_len]
+        keys = mx.repeat(k_cache[slots].astype(mx.float32), group, axis=1)
+        values = mx.repeat(v_cache[slots].astype(mx.float32), group, axis=1)
+        for t in range(extend_len):
+            position = cached_len + t
+            first = 0 if sliding_window is None else max(0, position - sliding_window + 1)
+            query = q[row + t].astype(mx.float32)
+            scores = mx.einsum("hd,lhd->hl", query, keys[first : position + 1]) * scale
+            # Key j of the slice sits position - first - j before the query.
+            reach = min(position + 1 - first, extent)
+            near = rel_bias[row + t, :, :reach][:, ::-1].astype(mx.float32)
+            far = mx.zeros((scores.shape[0], position + 1 - first - reach))
+            scores = scores + mx.concatenate([far, near], axis=-1)
+            if sinks is not None:
+                sink_row = sinks[row + t] if sinks.ndim == 2 else sinks
+                scores = mx.concatenate([sink_row.astype(mx.float32)[:, None], scores], axis=-1)
+                probs = mx.softmax(scores, axis=-1)[:, 1:]
+            else:
+                probs = mx.softmax(scores, axis=-1)
+            outputs.append(mx.einsum("hl,lhd->hd", probs, values[first : position + 1]))
+        row += extend_len
+    return mx.stack(outputs)
 
 
 __all__ = [

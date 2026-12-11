@@ -940,6 +940,11 @@ QWEN4_MOE_CONFIG: dict[str, JsonValue] = {
     "text_config": {"model_type": "qwen4_moe_text"},
 }
 FLINT_CONFIG: dict[str, JsonValue] = {"architectures": ["FlintForCausalLM"], "model_type": "flint"}
+INKLING2_CONFIG: dict[str, JsonValue] = {
+    "architectures": ["Inkling2LoopForConditionalGeneration"],
+    "model_type": "inkling2_loop",
+    "text_config": {"model_type": "inkling2_loop_text"},
+}
 
 # (config.json, flags, tool-call parser, reasoning parser)
 PARSER_SELECTION_CASES: list[tuple[dict[str, JsonValue] | None, list[str], str, str | None]] = [
@@ -975,14 +980,16 @@ def test_parsers_follow_the_model_family(
 
 
 # (directory name, config.json, tool-call parser, reasoning parser)
-FLINT_MARKER_CASES: list[tuple[str, dict[str, JsonValue], str, str | None]] = [
+CONFIG_MARKER_CASES: list[tuple[str, dict[str, JsonValue], str, str | None]] = [
     ("flint-probe", {"architectures": ["MistralForCausalLM"]}, "mistral", None),
     ("qwen-vs-flint", FLINT_CONFIG, "glm47", "flint"),
+    ("inkling2-probe", QWEN3_6_CONFIG, "qwen3_coder", "qwen3"),
+    ("qwen3-vs-inkling2", INKLING2_CONFIG, "inkling2", "inkling2"),
 ]
 
 
-@pytest.mark.parametrize(("name", "config", "tool_parser", "reasoning"), FLINT_MARKER_CASES)
-def test_flint_follows_its_config_not_its_path(
+@pytest.mark.parametrize(("name", "config", "tool_parser", "reasoning"), CONFIG_MARKER_CASES)
+def test_flint_and_inkling2_follow_their_config_not_their_path(
     tmp_path: Path,
     name: str,
     config: dict[str, JsonValue],

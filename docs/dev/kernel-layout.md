@@ -22,13 +22,15 @@ python/ftmetal/kernel/
   moe/             # routing, sorting, slot lookup, expert GEMMs
     affine/  fp/  unquantized/
   gemm/            # matmuls of dense layers
-    affine/
+    affine/  unquantized/
   norm/            # RMS norm variants
   rope/            # position encoding
   hc/              # hyper-connection
   sample/          # sampling
   kvcache/         # row reads and writes of the KV and state pools
   embedding/       # embedding lookup
+  models/          # kernels only one model family's package calls
+    inkling2/      # attention residual, message gates, short convolutions, query preparation
   service/         # CPU-side runtime services, not kernels, built into the same _C
     expert/        # ExpertService, expert_lru, expert_mailbox, victim_cache
     ple/           # PleService, ple_row_store
@@ -41,7 +43,8 @@ files is not. Don't create a directory until it has files.
 
 Pick the directory by what the kernel computes, and open a new one only when nothing fits. Most
 directories are flat. Only `attention/` has subdirectories per attention type (a new one gets its
-own, e.g. `attention/dsa/`), and only `moe/` and `gemm/` have them per quantization format.
+own, e.g. `attention/dsa/`), only `moe/` and `gemm/` have them per quantization format, and
+`models/` has one per model family.
 
 Cases that come up:
 
@@ -54,6 +57,13 @@ Cases that come up:
   QSA. Likewise `hc_norm` is a grouped (1 + w) RMS norm, so it is in `norm/offset_rms_norm`.
 - A new member of an existing family shares its directory, told apart by a prefix: DeepSeek's mHC
   would be `hc/mhc_*`.
+- A kernel that only one model family's package (`models/<family>/`) calls, cut along that
+  model's layer rather than a shared module's (Inkling 2's `attn_res`, `message_gate`,
+  `short_conv`, `q_prep`, `output_gate`), lives in `models/<family>/`, with the headers only it
+  uses. Nothing but `models/<family>/` imports it. It moves to the directory of what it computes
+  when a shared layer or a second family calls it. The variants a general kernel grows for that
+  family still stay in the general kernel (`flash_decode`'s bias by distance and sinks,
+  `moe_topk`'s selection bias).
 
 ### Quantization formats
 

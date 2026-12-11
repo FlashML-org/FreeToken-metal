@@ -2,7 +2,8 @@
 
 Port of FreeToken models/blocks.py (BaseLLMModel, SupportsMultimodal, embed_input_ids).
 Divergences: forward takes the Batch instead of reading it from the global Context;
-SupportsMultimodal has no place_encoder_weights (the tower stays resident).
+SupportsMultimodal has no place_encoder_weights (the tower stays resident); embed_input_ids
+takes the norm of a model that norms its token embeddings (Inkling 2's _NormedEmbedding).
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import mlx.core as mx
 from ftmetal.core import Batch
 from ftmetal.layers.base import BaseOP
 from ftmetal.layers.embedding import Embedding
+from ftmetal.layers.norm import RMSNorm
 from ftmetal.mm.item import MMItem
 
 
@@ -71,20 +73,27 @@ class SupportsMultimodal(Protocol):
         ...
 
 
-def embed_input_ids(embed_tokens: Embedding, batch: Batch, scale: float | None = None) -> mx.array:
-    """Token embeddings of the batch, times scale when given; on a chunk with image rows,
-    batch.mm_embeds' leading columns replace the rows batch.mm_rows, unscaled."""
+def embed_input_ids(
+    embed_tokens: Embedding,
+    batch: Batch,
+    scale: float | None = None,
+    norm: RMSNorm | None = None,
+) -> mx.array:
+    """Token embeddings of the batch, times scale when given, then through norm when given; on
+    a chunk with image rows, batch.mm_embeds' leading columns replace the rows batch.mm_rows,
+    unscaled and unnormed."""
     if batch.mm_embeds is None:
         x = embed_tokens.forward(batch.input_ids)
-        return x if scale is None else x * scale
     else:
-        assert batch.mm_rows is not None
         # Image rows carry content pad ids above the vocab: clamped for the lookup, the scatter
         # overwrites those rows.
         x = embed_tokens.forward(mx.minimum(batch.input_ids, embed_tokens.num_embeddings - 1))
-        x = x if scale is None else x * scale
+    x = x if scale is None else x * scale
+    x = x if norm is None else norm.forward(x)
+    if batch.mm_embeds is not None:
+        assert batch.mm_rows is not None
         x[batch.mm_rows] = batch.mm_embeds[:, : x.shape[1]].astype(x.dtype)
-        return x
+    return x
 
 
 __all__ = [

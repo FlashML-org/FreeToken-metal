@@ -61,6 +61,7 @@ TOOL_CALL_PARSER_CHOICES = (
     "minimax",
     "minimax_m3",
     "muse_glimmer",
+    "inkling2",
     "gpt_oss",
     "gpt-oss",
 )
@@ -83,6 +84,7 @@ REASONING_PARSER_CHOICES = (
     "gemma4",
     "flint",
     "ricursive",
+    "inkling2",
 )
 
 
@@ -223,12 +225,15 @@ def model_family_marker(model_path: str) -> str:
 
 
 def infer_tool_call_parser(model_path: str) -> str:
-    # note (jason-fxz): by config, not path: "flint" is a common word in a directory's name.
+    # note (jason-fxz): by config, not path: "flint" is a common word in a directory's name, and
+    # a path naming another family would take an Inkling 2 checkpoint's parser.
     type_marker = model_type_marker(model_path)
     if "ricursive" in type_marker:
         return "ricursive"
     if "flint" in type_marker:
         return "glm47"
+    if "inkling2" in type_marker:
+        return "inkling2"
     marker = model_family_marker(model_path)
     if "gpt_oss" in marker or "gpt-oss" in marker or "gptoss" in marker:
         return "gpt_oss"
@@ -272,6 +277,8 @@ def infer_reasoning_parser(model_path: str) -> str | None:
         return "ricursive"
     if "flint" in type_marker:
         return "flint"
+    if "inkling2" in type_marker:
+        return "inkling2"
     marker = model_family_marker(model_path)
     if "gpt_oss" in marker or "gpt-oss" in marker or "gptoss" in marker:
         return "gpt_oss"
@@ -573,7 +580,8 @@ def parse_args(argv: list[str], prog: str) -> ServerArgs:
         choices=REASONING_PARSER_CHOICES,
         default="auto",
         help="splits the chain-of-thought into reasoning_content; auto picks the model "
-        "family's (<think> for qwen3 and flint, the thought channel for gemma4), off disables it",
+        "family's (<think> for qwen3 and flint, the thought channel for gemma4, the message "
+        "segments of inkling2), off disables it",
     )
     parser.add_argument(
         "--text-model-only",
@@ -604,9 +612,9 @@ def parse_args(argv: list[str], prog: str) -> ServerArgs:
         metavar="N",
         default=MultimodalConfig.image_max_tokens,
         help="Most tokens an image may take: the image processor scales larger images down to "
-        "it, in the family's own units (Qwen VL: one token per 32x32 pixels). Default: the "
-        "image processor's default (Qwen VL: 4096, a 2048x2048 image), else the checkpoint's "
-        "limit.",
+        "it, in the family's own units (Qwen VL: one token per 32x32 pixels, Inkling 2: per "
+        "40x40). Default: the image processor's default (Qwen VL: 4096, a 2048x2048 image; "
+        "Inkling 2: 4096, 2560x2560), else the checkpoint's limit.",
     )
     parser.add_argument(
         "--allowed-media-domains",

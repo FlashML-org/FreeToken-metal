@@ -9,7 +9,9 @@ prefix hit; with a GDN state pool the hybrid radix commit donates the track
 snapshot, which stays at or below the prompt's reusable prefix end so a next turn resumes
 there, a finish donates its live slot, and both currencies evict under pressure; with a
 window pool the SWA radix commit keeps the windows a next prompt can resume from, and the
-window slots evict on their own; naive with a GDN state pool holds one zeroed live slot per
+window slots evict on their own; with a window state pool too a request holds state rows
+only for the tokens a later step or a resume reads, and a prompt resumes only where both
+windows are behind it; naive with a GDN state pool holds one zeroed live slot per
 running request and gives it back on finish and abort; a fresh admission that gets no first
 chunk for any reason but an image waiting for its own pass fails. Parts port FreeToken
 tests/scheduler/test_hybrid_cache_manager.py, test_commit_repoints_page_table.py,
@@ -34,6 +36,12 @@ from ftmetal.kvcache.swa_pool import (
     SWA_RETAIN_GAP,
     SWAKVCache,
     swa_radix_floor_tokens,
+)
+from ftmetal.kvcache.window_state_pool import (
+    RESERVED_ROWS,
+    SENTINEL_ROW,
+    WindowStatePool,
+    state_per_req_floor,
 )
 from ftmetal.models.config import KVCacheGroupSpec
 from ftmetal.scheduler.cache import CacheManager, MatchResult, resolve_cache_type
@@ -499,8 +507,24 @@ def test_pending_tokens_count_past_the_cached_prefix() -> None:
 
 
 WINDOW = 8
+# The window of the state a model keeps beside its window K/V.
+STATE_WINDOW = 3
 # A token no prompt holds: what the driver samples.
 SAMPLED = 999
+
+
+def make_state_pool(
+    num_rows: int, num_full_tokens: int, outer_window: int = WINDOW
+) -> WindowStatePool:
+    spec = KVCacheGroupSpec(
+        name="state",
+        attn_type=AttnType.WINDOW_STATE,
+        layer_ids=(0, 1),
+        sliding_window=STATE_WINDOW,
+        row_parts=(("out", 4),),
+        outer_window=outer_window,
+    )
+    return WindowStatePool(spec, num_rows, num_full_tokens, mx.float16)
 
 
 def swa_manager(
@@ -509,10 +533,18 @@ def swa_manager(
     num_swa_tokens: int,
     cache_type: Literal["naive", "swa_radix"],
     max_running_req: int = 2,
+    num_state_rows: int | None = None,
+    window: int = WINDOW,
 ) -> tuple[CacheManager, TableManager]:
-    pool = make_window_pool(WINDOW, num_swa_tokens, (num_pages + 1) * page_size)
+    num_full_tokens = (num_pages + 1) * page_size
+    pool = make_window_pool(window, num_swa_tokens, num_full_tokens)
+    state_pool = (
+        None if num_state_rows is None else make_state_pool(num_state_rows, num_full_tokens, window)
+    )
     page_table = np.zeros((max_running_req + 1, 256), dtype=np.int32)
-    manager = CacheManager(num_pages, page_size, page_table, cache_type, swa_pool=pool)
+    manager = CacheManager(
+        num_pages, page_size, page_table, cache_type, swa_pool=pool, state_pool=state_pool
+    )
     return manager, TableManager(max_running_reqs=max_running_req, page_table=page_table)
 
 
@@ -524,6 +556,15 @@ def check_window_live(manager: CacheManager, steps: list[tuple[Req, int, int]]) 
     for req, start, stop in steps:
         window = pool.translate(manager.page_table[req.table_idx, start:stop])
         assert SENTINEL_SLOT not in window, f"{req} reads a freed window slot in [{start}, {stop})"
+
+
+def check_state_live(manager: CacheManager, steps: list[tuple[Req, int, int]]) -> None:
+    """Every state row a step reads or writes, [start, stop) at its launch, is there."""
+    pool = manager.state_pool
+    assert pool is not None
+    for req, start, stop in steps:
+        rows = pool.translate(manager.page_table[req.table_idx, start:stop])
+        assert SENTINEL_ROW not in rows, f"{req} has no state row somewhere in [{start}, {stop})"
 
 
 def check_live_slots(pool: LinearStatePool, batch: Batch) -> None:
@@ -571,6 +612,7 @@ def serve(
     arrives before iteration arrive_at[i] (all before the first by default) with reuse_lens[i];
     the first prompt is aborted before iteration abort_at."""
     pool = manager.swa_pool
+    state_pool = manager.state_pool
     gdn_pool = manager.linear_state_pool
     if gdn_pool is not None and manager.is_hybrid:
         linear_backend = LinearAttnBackend(gdn_pool, manager.page_size)
@@ -589,6 +631,7 @@ def serve(
     finished: set[Req] = set()
     in_flight: Batch | None = None
     steps: list[tuple[Req, int, int]] = []
+    state_steps: list[tuple[Req, int, int]] = []
     iterations = 0
     last_arrival = max(arrivals)
     while iterations < last_arrival or prefill.runnable or decode.runnable or in_flight is not None:
@@ -606,8 +649,20 @@ def serve(
                 table.free(aborted.table_idx)
         batch = prefill.schedule_next_batch(max_extend_tokens) or decode.schedule_next_batch()
         steps = []
+        state_steps = []
         if batch is not None:
             manager.allocate_paged(batch.reqs)
+            if state_pool is not None:
+                # A step reads the state window before its tokens; a decode step writes its own.
+                state_steps = [
+                    (
+                        req,
+                        max(0, req.cached_len - state_pool.window),
+                        req.device_len if batch.is_decode else req.cached_len,
+                    )
+                    for req in batch.reqs
+                ]
+                check_state_live(manager, state_steps)
             if pool is not None:
                 steps = [
                     (req, max(0, req.cached_len - pool.sliding_window + 1), req.device_len)
@@ -661,6 +716,8 @@ def serve(
             if pool is not None:
                 # The drain freed nothing the step in flight reads.
                 check_window_live(manager, [step for step in steps if step[0] not in finished])
+            if state_pool is not None:
+                check_state_live(manager, [step for step in state_steps if step[0] not in finished])
         in_flight = batch
     manager.check_integrity()
     return Served(
@@ -690,6 +747,10 @@ class SWACase(NamedTuple):
     num_pages: int = 128
     # The driver iteration the first round's first prompt is aborted at.
     abort_at: int | None = None
+    # Rows of a window state pool beside the window pool; None: no window state.
+    num_state_rows: int | None = None
+    # The K/V window.
+    window: int = WINDOW
 
 
 PROMPT = run(1, 40)
@@ -819,10 +880,150 @@ SWA_CASES = [
 ]
 
 
+# A conversation of short turns, each the one before with its four sampled tokens and twenty
+# new ones: every turn's resume points lie inside one K/V window of 64.
+SHORT_TURNS = [run(1, 40)]
+for first in (100, 200, 300):
+    SHORT_TURNS.append(SHORT_TURNS[-1] + [SAMPLED] * 4 + run(first, 20))
+
+STATE_CASES = [
+    SWACase(
+        "the same prompt again resumes where both windows are behind it",
+        page_size=1,
+        num_swa_tokens=64,
+        max_extend_tokens=12,
+        output_len=6,
+        rounds=[[PROMPT], [PROMPT]],
+        cached_lens=[[0], [39]],
+        num_state_rows=64,
+    ),
+    SWACase(
+        "a cut inside the K/V window but before the prompt-end state rows misses",
+        page_size=1,
+        num_swa_tokens=64,
+        max_extend_tokens=64,
+        output_len=4,
+        rounds=[[run(1, 40)], [run(1, 22) + run(100, 10)], [run(1, 30) + run(200, 10)]],
+        cached_lens=[[0], [0], [30]],
+        num_state_rows=64,
+    ),
+    SWACase(
+        "the next turn resumes at the end of the decoded tokens",
+        page_size=1,
+        num_swa_tokens=96,
+        max_extend_tokens=12,
+        output_len=12,
+        rounds=[[PROMPT], [PROMPT + [SAMPLED] * 12 + run(200, 9)]],
+        cached_lens=[[0], [51]],
+        num_state_rows=64,
+    ),
+    SWACase(
+        "whole pages: the next turn resumes at the last page boundary of the decoded tokens",
+        page_size=4,
+        num_swa_tokens=96,
+        max_extend_tokens=12,
+        output_len=12,
+        rounds=[[PROMPT], [PROMPT + [SAMPLED] * 12 + run(200, 9)]],
+        cached_lens=[[0], [48]],
+        num_state_rows=96,
+    ),
+    SWACase(
+        "two requests decode together on state rows at the floor",
+        page_size=4,
+        num_swa_tokens=swa_radix_floor_tokens(WINDOW, 4, 2, 16) + 1,
+        max_extend_tokens=16,
+        output_len=40,
+        rounds=[[run(1, 60), run(500, 50)]],
+        cached_lens=[[0, 0]],
+        num_state_rows=2 * state_per_req_floor(STATE_WINDOW, 4) + RESERVED_ROWS,
+    ),
+    SWACase(
+        "dry state rows take the oldest resume points of the tree",
+        page_size=1,
+        num_swa_tokens=128,
+        max_extend_tokens=32,
+        output_len=4,
+        rounds=[[run(1, 20)], [run(100, 20)], [run(200, 20)], [run(1, 20), run(200, 20)]],
+        cached_lens=[[0], [0], [0], [0, 19]],
+        num_state_rows=2 * state_per_req_floor(STATE_WINDOW, 1) + RESERVED_ROWS,
+    ),
+    SWACase(
+        "a prompt recomputing a node a running request locks moves its rows behind it",
+        page_size=1,
+        num_swa_tokens=200,
+        max_extend_tokens=12,
+        output_len=30,
+        rounds=[[PROMPT], [PROMPT, PROMPT[:30] + run(500, 3)], [PROMPT[:30] + run(500, 3)]],
+        cached_lens=[[0], [39, 0], [32]],
+        num_pages=256,
+        num_state_rows=128,
+    ),
+    SWACase(
+        "an aborted chunk in flight commits the tail rows its next chunk would read",
+        page_size=1,
+        num_swa_tokens=64,
+        max_extend_tokens=12,
+        output_len=4,
+        rounds=[[PROMPT], [PROMPT]],
+        cached_lens=[[0], [24]],
+        abort_at=3,
+        num_state_rows=64,
+    ),
+    SWACase(
+        "pages wider than the state window and gap: the same prompt resumes at its last page",
+        page_size=32,
+        num_swa_tokens=256,
+        max_extend_tokens=64,
+        output_len=6,
+        rounds=[[PROMPT], [PROMPT]],
+        cached_lens=[[0], [32]],
+        num_state_rows=2 * state_per_req_floor(STATE_WINDOW, 32) + RESERVED_ROWS,
+    ),
+    SWACase(
+        "16-token pages: a next turn that diverges a page before the prompt's end resumes there",
+        page_size=16,
+        num_swa_tokens=256,
+        max_extend_tokens=64,
+        output_len=4,
+        rounds=[[run(1, 64)], [run(1, 48) + run(300, 10)]],
+        cached_lens=[[0], [48]],
+        num_state_rows=2 * state_per_req_floor(STATE_WINDOW, 16) + RESERVED_ROWS,
+    ),
+    SWACase(
+        "short turns: a resume locks only the state rows it reads, so later turns still fit",
+        page_size=1,
+        num_swa_tokens=512,
+        max_extend_tokens=64,
+        output_len=4,
+        rounds=[[turns] for turns in SHORT_TURNS],
+        cached_lens=[[0], [43], [67], [91]],
+        num_pages=256,
+        num_state_rows=state_per_req_floor(STATE_WINDOW, 1) + 20 + RESERVED_ROWS,
+        window=64,
+    ),
+    SWACase(
+        "naive frees every state row it took",
+        page_size=4,
+        num_swa_tokens=96,
+        max_extend_tokens=12,
+        output_len=12,
+        rounds=[[PROMPT], [PROMPT]],
+        cached_lens=[[0], [0]],
+        cache_type="naive",
+        num_state_rows=2 * state_per_req_floor(STATE_WINDOW, 4) + RESERVED_ROWS,
+    ),
+]
+
+
 def test_swa_radix_serves_and_resumes_prompts_and_leaks_nothing() -> None:
-    for case in SWA_CASES:
+    for case in SWA_CASES + STATE_CASES:
         manager, table = swa_manager(
-            case.page_size, case.num_pages, case.num_swa_tokens, case.cache_type
+            case.page_size,
+            case.num_pages,
+            case.num_swa_tokens,
+            case.cache_type,
+            num_state_rows=case.num_state_rows,
+            window=case.window,
         )
         cached_lens = [
             serve(
@@ -852,6 +1053,31 @@ def test_swa_radix_commit_keeps_only_the_last_window() -> None:
     assert manager.match_req(np.array(run(1, 15) + run(100, 10))) == MatchResult(None, None)
     hit = manager.match_req(np.array(run(1, 30) + run(200, 10))).handle
     assert hit is not None and hit.cached_len == 30
+    with manager.lazy_free_region():
+        manager.cache_req(req, finished=True)
+    manager.check_integrity()
+
+
+def test_a_commit_keeps_state_rows_only_before_the_prompt_end() -> None:
+    """A prefill chunk takes state rows only for its tail; the commit hands the tree the
+    state window and the retain gap before the prompt's end, and a cut resumes only there."""
+    manager, _ = swa_manager(1, 128, 64, "swa_radix", num_state_rows=64)
+    cache, state_pool = manager.swa_parts()[0], manager.state_pool
+    assert state_pool is not None
+    req = prefilled(manager, None, 0, run(1, 40), track_seqlen=None)
+    kept = STATE_WINDOW + SWA_RETAIN_GAP
+    assert (
+        req.state_live == ((40 - kept, 40),)
+        and state_pool.available_size == 64 - RESERVED_ROWS - kept
+    )
+    with manager.lazy_free_region():
+        manager.cache_req(req, finished=False)
+    assert (cache.window_evictable[1], cache.window_protected[1]) == (0, kept)
+    assert req.state_live == () and state_pool.available_size == 64 - RESERVED_ROWS - kept
+    # Inside the K/V window, but the state rows start at 21: three of them reach 24.
+    assert manager.match_req(np.array(run(1, 23) + run(100, 10))) == MatchResult(None, None)
+    hit = manager.match_req(np.array(run(1, 24) + run(200, 10))).handle
+    assert hit is not None and hit.cached_len == 24
     with manager.lazy_free_region():
         manager.cache_req(req, finished=True)
     manager.check_integrity()

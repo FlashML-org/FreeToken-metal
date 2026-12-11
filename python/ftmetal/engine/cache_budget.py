@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Protocol
 
 import mlx.core as mx
 
@@ -64,6 +64,7 @@ POOL_LABELS: dict[AttnType, str] = {
     AttnType.SWA: "swa window",
     AttnType.LINEAR: "gdn slots",
     AttnType.QSA: "qsa kv pages",
+    AttnType.WINDOW_STATE: "window state",
 }
 
 
@@ -197,12 +198,18 @@ def choose_moe_strategy(resident: BudgetReport, reserve_pages: int) -> MoeStrate
         return "offload"
 
 
+class BankBytes(Protocol):
+    """The bytes the offload cache's banks take with num_slots slots."""
+
+    def __call__(self, num_slots: int) -> int: ...
+
+
 def resolve_moe_cache_size(
     requested: int,
     *,
     report: BudgetReport,
     reserve_pages: int,
-    slot_bytes: int,
+    bank_bytes: BankBytes,
     staging_bytes: int,
     num_layers: int,
     num_experts: int,
@@ -210,23 +217,28 @@ def resolve_moe_cache_size(
     total_experts: int,
     prefill_overlap: bool,
     buffer_placement: PrefillBufferPlacement,
+    layer_order: tuple[int, ...] = (),
 ) -> int:
-    """The offload cache's slots: requested when set (at least one token's experts per layer,
-    and the two prefill buffers with prefill overlap: min_cache_size), else what the paged
-    pools of report (which has no experts line) leave past reserve_pages, from that floor to
-    every expert."""
+    """The offload cache's slots: requested when set (at least one token's experts per layer
+    and visit of layer_order, and the two prefill buffers with prefill overlap:
+    min_cache_size), else what the paged pools of report (which has no experts line) leave
+    past reserve_pages, from that floor to every expert: the most slots whose banks
+    (bank_bytes of a slot count, growing with it short of every expert, which takes no
+    prefill buffers: the pools' rows differ in width when the layers' experts do) fit."""
     floor = min_cache_size(
         num_layers,
         num_experts,
         top_k,
         prefill_overlap=prefill_overlap,
         buffer_placement=buffer_placement,
+        layer_order=layer_order,
     )
     if requested > 0 and requested < floor:
+        visits = "layer and visit" if len(layer_order) > num_layers else "layer"
         reason = (
-            "one token's experts per layer and the two prefill buffers"
+            f"one token's experts per {visits} and the two prefill buffers"
             if prefill_overlap
-            else "one token's experts per layer"
+            else f"one token's experts per {visits}"
         )
         hint = " or pass --disable-moe-prefill-overlap" if prefill_overlap else ""
         raise ValueError(
@@ -236,7 +248,16 @@ def resolve_moe_cache_size(
         return requested
     else:
         spare = report.paged_bytes - reserve_pages * report.bytes_per_page - staging_bytes
-        return max(floor, min(spare // slot_bytes, total_experts))
+        low, high = floor, max(floor, total_experts)
+        if bank_bytes(high) <= spare:
+            return high
+        while low < high:
+            middle = (low + high + 1) // 2
+            if bank_bytes(middle) <= spare:
+                low = middle
+            else:
+                high = middle - 1
+        return low
 
 
 def plan_budget(
@@ -334,6 +355,7 @@ __all__ = [
     "OFFLOAD_IN_FLIGHT_STEPS",
     "POOL_LABELS",
     "VICTIM_CACHE_HOST_RESERVE_BYTES",
+    "BankBytes",
     "BudgetReport",
     "activation_reserve_bytes",
     "choose_moe_strategy",
