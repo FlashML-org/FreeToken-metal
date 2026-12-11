@@ -3,7 +3,7 @@
 A row whose element count is a multiple of four moves in 4-vectors, any other one by
 element; each pool dtype (bf16 K/V and conv, fp32 GDN state, int32 tokens) takes both.
 kv_write_int8 stores the reference quantizer's codes and scales bit for bit, a zero vector
-as zero codes at scale zero; kv_read_int8 returns listed slots' codes times their scales.
+as zero codes at scale zero.
 """
 
 import mlx.core as mx
@@ -11,7 +11,6 @@ import pytest
 
 from ftmetal.kernel.kvcache.pool_rows import (
     copy_rows,
-    kv_read_int8,
     kv_write,
     kv_write_int8,
     scatter_rows,
@@ -82,9 +81,7 @@ def test_kv_write_matches_reference() -> None:
     [(mx.bfloat16, 2, 256), (mx.float16, 8, 64), (mx.float32, 4, 128), (mx.bfloat16, 1, 32)],
     ids=["bf16-D256", "fp16-D64", "fp32-D128", "bf16-D32"],
 )
-def test_kv_int8_write_and_read_match_reference(
-    dtype: mx.Dtype, num_kv_heads: int, head_dim: int
-) -> None:
+def test_kv_write_int8_matches_reference(dtype: mx.Dtype, num_kv_heads: int, head_dim: int) -> None:
     shape = (16, num_kv_heads, head_dim)
     k_cache = mx.random.randint(-127, 128, shape).astype(mx.int8)
     v_cache = mx.random.randint(-127, 128, shape).astype(mx.int8)
@@ -105,16 +102,6 @@ def test_kv_int8_write_and_read_match_reference(
     assert mx.array_equal(v_cache, expected_v)
     assert mx.array_equal(kv_scale, expected_scale)
     assert not mx.any(k_cache[0, 0]).item() and kv_scale[0, 0, 0].item() == 0
-
-    slots = ids(9, 15, 3, 9, 0)
-    read_k, read_v = kv_read_int8(k_cache, v_cache, kv_scale, slots, dtype)
-    scale = kv_scale[slots]
-    assert mx.array_equal(
-        read_k, (k_cache[slots].astype(mx.float32) * scale[..., 0:1]).astype(dtype)
-    )
-    assert mx.array_equal(
-        read_v, (v_cache[slots].astype(mx.float32) * scale[..., 1:2]).astype(dtype)
-    )
 
 
 def test_non_contiguous_rows_are_written_correctly() -> None:

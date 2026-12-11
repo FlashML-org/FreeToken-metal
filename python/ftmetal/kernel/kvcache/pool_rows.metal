@@ -5,8 +5,6 @@
 // split the head dim; a K or V vector becomes int8 codes round(x / scale) with its own
 // scale = max |x| / 127. Buffer slots: 0 k_cache / 1 v_cache [slots, HKV, D] int8, 2 kv_scale
 // [slots, HKV, 2] fp32 (K scale, V scale), 3 dst_ids, 4 (HKV, D), 5 k / 6 v [rows, HKV, D].
-// kv_read_int8 reads listed slots back in the same layout and slots, 3 holding the slots to
-// read: k and v get each vector's codes times its scale.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -81,37 +79,10 @@ template <typename T>
   }
 }
 
-template <typename T>
-[[kernel]] void kv_read_int8(
-    device const char* k_cache [[buffer(0)]],
-    device const char* v_cache [[buffer(1)]],
-    device const float* kv_scale [[buffer(2)]],
-    device const int* src_ids [[buffer(3)]],
-    constant const int2& heads_dim [[buffer(4)]],
-    device T* k [[buffer(5)]],
-    device T* v [[buffer(6)]],
-    uint3 tgpig [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
-  const int num_kv_heads = heads_dim.x;
-  const int head_dim = heads_dim.y;
-  const int lane_dim = head_dim / 32;
-  const size_t src_head = (size_t)src_ids[tgpig.y] * num_kv_heads + tgpig.x;
-  const size_t src = src_head * head_dim + lane * lane_dim;
-  const size_t dst = ((size_t)tgpig.y * num_kv_heads + tgpig.x) * head_dim + lane * lane_dim;
-  const float2 scale = *(const device packed_float2*)(kv_scale + src_head * 2);
-  for (int i = 0; i < lane_dim; ++i) {
-    k[dst + i] = T(float(k_cache[src + i]) * scale.x);
-    v[dst + i] = T(float(v_cache[src + i]) * scale.y);
-  }
-}
-
 #define FTMETAL_KV_INT8_INSTANTIATE(T, NAME)                                              \
   template [[host_name("kv_write_int8_" #NAME)]] [[kernel]] void kv_write_int8<T>(        \
       device char*, device char*, device float*, device const int*, constant const int2&, \
-      device const T*, device const T*, uint3, uint);                                     \
-  template [[host_name("kv_read_int8_" #NAME)]] [[kernel]] void kv_read_int8<T>(          \
-      device const char*, device const char*, device const float*, device const int*,     \
-      constant const int2&, device T*, device T*, uint3, uint);
+      device const T*, device const T*, uint3, uint);
 
 FTMETAL_KV_INT8_INSTANTIATE(half, half)
 FTMETAL_KV_INT8_INSTANTIATE(bfloat, bfloat)

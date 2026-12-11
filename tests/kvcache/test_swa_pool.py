@@ -121,12 +121,10 @@ def test_kv_cost_prices_what_from_spec_allocates() -> None:
         assert full_pool.num_tokens == (num_pages + 1) * case.page_size
 
 
-# Int8 pools take head dims that are multiples of 32.
 def test_int8_kv_cost_prices_what_from_spec_allocates() -> None:
     config = replace(sizing_config("radix", 1, None), kv_cache_dtype="int8")
-    specs = (replace(FULL_SPEC, head_dim=32), replace(SPEC, head_dim=32))
-    cost = pool_costs(specs, config)[AttnType.SWA]
-    swa_pool = create_pools(specs, config, 10)[AttnType.SWA]
+    cost = pool_costs((FULL_SPEC, SPEC), config)[AttnType.SWA]
+    swa_pool = create_pools((FULL_SPEC, SPEC), config, 10)[AttnType.SWA]
     assert isinstance(swa_pool, SWAKVCache) and swa_pool.kv_dtype == mx.int8
     assert cost == (0, sum(array.nbytes for array in swa_pool.arrays()))
 

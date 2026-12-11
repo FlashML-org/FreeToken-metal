@@ -44,7 +44,7 @@ from ftmetal.moe.slot_pools import (
 CacheTypeChoice = Literal["naive", "radix"]
 # What the paged pools store K and V in: auto is the model's dtype, bf16 names it (the
 # attention kernels read unquantized K and V in the query's dtype); int8 is one byte per
-# element with an fp32 scale per token and kv head.
+# element with an fp32 scale per K and per V vector (a token's kv head).
 KVCacheDtypeChoice = Literal["auto", "bf16", "int8"]
 # How routed experts are served: fused keeps them resident, offload reads them into a slot
 # cache, auto picks fused when every expert fits the memory budget.

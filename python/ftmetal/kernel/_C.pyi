@@ -340,15 +340,6 @@ def kv_write_int8(
     *,
     stream: Stream = None,
 ) -> list[mx.array]: ...
-def kv_read_int8(
-    k_cache: mx.array,
-    v_cache: mx.array,
-    kv_scale: mx.array,
-    src_ids: mx.array,
-    dtype: mx.Dtype,
-    *,
-    stream: Stream = None,
-) -> list[mx.array]: ...
 def gdn_decode(
     conv_pool: mx.array,
     state_pool: mx.array,
