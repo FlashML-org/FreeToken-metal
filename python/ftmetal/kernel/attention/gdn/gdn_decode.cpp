@@ -48,11 +48,10 @@ std::vector<mx::array> gdn_decode(
     throw std::invalid_argument(
         "ftmetal gdn_decode: conv_pool [S, K, C], state_pool [S, HV, DV, DK], conv_in [B, C]");
   }
-  if (state_pool.dtype() != mx::float32) {
-    throw std::invalid_argument("ftmetal gdn_decode: state_pool must be float32");
-  }
   auto dtype = conv_pool.dtype();
   metal_type(dtype, "gdn_decode");
+  // The recurrent state is stored in any float dtype; the kernel computes in fp32.
+  metal_type(state_pool.dtype(), "gdn_decode");
   int num_slots = conv_pool.shape(0);
   int conv_kernel = conv_pool.shape(1);
   int conv_dim = conv_pool.shape(2);
@@ -90,7 +89,7 @@ std::vector<mx::array> gdn_decode(
   }
   return mx::array::make_arrays(
       {conv_pool.shape(), state_pool.shape(), {batch, num_v_heads, value_dim}},
-      {dtype, mx::float32, dtype},
+      {dtype, state_pool.dtype(), dtype},
       std::make_shared<GDNDecode>(stream, shape),
       inputs);
 }
@@ -118,7 +117,8 @@ void GDNDecode::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::a
     return;
   }
   std::string type = metal_type(outputs[0].dtype(), "gdn_decode");
-  std::string library_name = "ftmetal_gdn_decode_" + type + "_" +
+  std::string state_type = metal_type(outputs[1].dtype(), "gdn_decode");
+  std::string library_name = "ftmetal_gdn_decode_" + type + "_" + state_type + "_" +
       std::to_string(shape_.num_k_heads) + "_" + std::to_string(shape_.num_v_heads) + "_" +
       std::to_string(shape_.key_dim) + "_" + std::to_string(shape_.value_dim) + "_" +
       std::to_string(shape_.conv_kernel);
@@ -128,6 +128,7 @@ void GDNDecode::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::a
   auto* library = d.get_library(library_name, [&]() {
     std::string source = gdn_decode_source;
     replace_all(source, "{{T}}", type);
+    replace_all(source, "{{ST}}", state_type);
     replace_all(source, "{{HK}}", std::to_string(shape_.num_k_heads));
     replace_all(source, "{{HV}}", std::to_string(shape_.num_v_heads));
     replace_all(source, "{{DK}}", std::to_string(shape_.key_dim));

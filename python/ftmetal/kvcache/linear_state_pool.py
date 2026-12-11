@@ -15,7 +15,9 @@ cache is linear_state_checkpoints slots on top of the running requests', by defa
 max(4, 2 x max_running_req). Naive holds only each running request's live
 slot and the padding slot, FreeToken's naive size; the live slot is a free-list slot the
 request takes at admission and returns at its finish or abort (SGLang's
-HybridReqToTokenPool), where FreeToken's naive keys it by table_idx.
+HybridReqToTokenPool), where FreeToken's naive keys it by table_idx. The recurrent states'
+dtype (FreeToken's ssm_dtype) comes from the engine config, the pool config's
+ssm_state_dtype.
 """
 
 from __future__ import annotations
@@ -76,15 +78,19 @@ def linear_pool_num_slots(config: PoolConfig) -> int:
 
 
 class LinearStatePool(BasePool):
-    def __init__(self, spec: KVCacheGroupSpec, num_slots: int, dtype: mx.Dtype) -> None:
+    def __init__(
+        self, spec: KVCacheGroupSpec, num_slots: int, dtype: mx.Dtype, state_dtype: mx.Dtype
+    ) -> None:
+        """dtype: the conv states' and the model's slot states'; state_dtype: the recurrent
+        states'."""
         self._num_slots = num_slots
         self.conv_dtype = dtype
-        self.state_dtype = spec.state_dtype
+        self.state_dtype = state_dtype
         self.conv_states = [
             mx.zeros((num_slots, *spec.conv_shape), dtype=dtype) for _ in spec.layer_ids
         ]
         self.recurrent_states = [
-            mx.zeros((num_slots, *spec.state_shape), dtype=spec.state_dtype) for _ in spec.layer_ids
+            mx.zeros((num_slots, *spec.state_shape), dtype=state_dtype) for _ in spec.layer_ids
         ]
         # A model's own per-slot states by name, zeroed with the slot.
         self.slot_states = {
@@ -98,12 +104,13 @@ class LinearStatePool(BasePool):
 
     @classmethod
     def kv_cost(cls, spec: KVCacheGroupSpec, config: PoolConfig) -> PoolCost:
-        return PoolCost(0, linear_pool_num_slots(config) * spec.slot_bytes(config.dtype))
+        slot_bytes = spec.slot_bytes(config.dtype, config.ssm_state_dtype)
+        return PoolCost(0, linear_pool_num_slots(config) * slot_bytes)
 
     @classmethod
     def from_spec(cls, spec: KVCacheGroupSpec, config: PoolConfig, num_pages: int) -> Self:
         # Slots follow the concurrency, not the page count.
-        return cls(spec, linear_pool_num_slots(config), config.dtype)
+        return cls(spec, linear_pool_num_slots(config), config.dtype, config.ssm_state_dtype)
 
     @property
     def num_free_slots(self) -> int:

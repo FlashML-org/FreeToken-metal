@@ -5,6 +5,8 @@ scheduler, overlap) run the same random weights: prefill logits must match and
 greedy decode must agree token for token, also for a chat turn resumed from the
 snapshot the previous turn left below its generation suffix. A bf16 checkpoint that stores
 GDN tensors in float32, as Qwen3.5 does, must serve exactly as one that stores them in bf16.
+With the GDN state stored in bf16 or fp16, requests fed mlx-lm's tokens must see its logits
+within the rounding's tolerance, replayed decode steps exactly the eager ones.
 """
 
 from __future__ import annotations
@@ -20,8 +22,10 @@ from mlx.utils import tree_flatten
 from mlx_lm.models import qwen3_5 as reference
 from pydantic import JsonValue
 
-from ftmetal.core import SamplingParams
-from ftmetal.engine.config import CacheTypeChoice, EngineConfig
+from ftmetal.core import Batch, SamplingParams
+from ftmetal.engine.config import CacheTypeChoice, EngineConfig, MambaSsmCacheDtypeChoice
+from ftmetal.engine.engine import ForwardOutput
+from ftmetal.engine.sample import BatchSamplingArgs
 from ftmetal.message.backend import UserMsg
 from ftmetal.message.tokenizer import TokenizeMsg
 from ftmetal.models.qwen3_5_moe.model import Qwen3_5MoeForCausalLM
@@ -201,6 +205,147 @@ def test_naive_cache_matches_mlx_lm(tmp_path: Path) -> None:
     logits = last_chunk_logits(scheduler, third)
     expected_logits, _ = reference_greedy(model, third, 1)
     assert mx.allclose(logits[0], expected_logits[-1], atol=1e-4, rtol=1e-4)
+
+
+class ForcedTokens:
+    """Stands in for the engine's forward_batch and sampler: each request samples tokens[uid]
+    in turn, and the logits row it sampled from and its prefix-cache hit are kept."""
+
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, scheduler: Scheduler, tokens: dict[int, list[int]]
+    ) -> None:
+        engine = scheduler.engine
+        self.engine_forward_batch = engine.forward_batch
+        self.tokens = tokens
+        self.logits: dict[int, list[mx.array]] = {uid: [] for uid in tokens}
+        self.cached_lens: dict[int, int] = {}
+        # The request of each row the forward samples; None for a prompt chunk before the last.
+        self.sampled_uids: list[int | None] = []
+        monkeypatch.setattr(engine, "forward_batch", self.forward_batch)
+        monkeypatch.setattr(engine.sampler, "sample", self.sample)
+
+    def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
+        self.sampled_uids = [req.uid if req.can_decode else None for req in batch.reqs]
+        for req in batch.reqs if batch.is_prefill else []:
+            self.cached_lens.setdefault(req.uid, req.cached_len)
+        return self.engine_forward_batch(batch, args)
+
+    def sample(self, logits: mx.array, args: BatchSamplingArgs) -> mx.array:
+        # The forced tokens do not read the logits, so the step would not compute them.
+        mx.eval(logits)
+        next_tokens = []
+        for row, uid in enumerate(self.sampled_uids):
+            if uid is None:
+                next_tokens.append(0)
+            else:
+                next_tokens.append(self.tokens[uid][len(self.logits[uid])])
+                self.logits[uid].append(logits[row])
+        return mx.array(next_tokens, dtype=mx.int32)
+
+
+# Prompts of a per-token (21) and a chunked (150) GDN prefill, which decode together; the
+# chunked one leaves a snapshot at 128, from which a third prompt sharing its first 140
+# tokens resumes.
+STATE_DTYPE_PROMPT_LENS = (21, 150)
+SHARED_PREFIX_LEN = 140
+SNAPSHOT_LEN = 128
+STATE_DTYPE_STEPS = 16
+
+
+def forced_state_dtype_logits(
+    monkeypatch: pytest.MonkeyPatch,
+    path: Path,
+    model: reference.Model,
+    state_dtype: MambaSsmCacheDtypeChoice,
+    attention_backend: str,
+    command_graph: bool,
+) -> tuple[dict[int, mx.array], dict[int, mx.array]]:
+    """Every request fed mlx-lm's greedy tokens: (the logits each sampled from, mlx-lm's)."""
+    rng = np.random.default_rng(11)
+    prompts = [[int(t) for t in rng.integers(1, 120, size=n)] for n in STATE_DTYPE_PROMPT_LENS]
+    prompts.append(prompts[1][:SHARED_PREFIX_LEN] + [int(t) for t in rng.integers(1, 120, 20)])
+    tokens = {
+        uid: reference_greedy(model, prompt, STATE_DTYPE_STEPS)[1]
+        for uid, prompt in enumerate(prompts)
+    }
+    config = EngineConfig(
+        model_path=str(path),
+        dtype=mx.float32,
+        max_running_req=2,
+        page_size=4,
+        attention_backend=attention_backend,
+        num_page_override=128,
+        max_extend_tokens_override=256,
+        command_graph=command_graph,
+        mamba_ssm_cache_dtype=state_dtype,
+    )
+    scheduler = Scheduler(config, eos_token_ids={127})
+    pool = scheduler.engine.ctx.linear_state_pool
+    assert pool is not None and pool.recurrent_states[0].dtype == config.ssm_state_dtype
+    forced = ForcedTokens(monkeypatch, scheduler, tokens)
+    params = SamplingParams(temperature=0.0, max_tokens=STATE_DTYPE_STEPS, ignore_eos=True)
+    for uids in ((0, 1), (2,)):
+        for uid in uids:
+            scheduler.add_request(uid, np.array(prompts[uid], dtype=np.int32), params)
+        scheduler.run_until_idle()
+    scheduler.cache_manager.check_integrity()
+    assert forced.cached_lens == {0: 0, 1: 0, 2: SNAPSHOT_LEN}
+    expected = {
+        uid: reference_greedy(model, prompt + tokens[uid][:-1], 1)[0][len(prompt) - 1 :]
+        for uid, prompt in enumerate(prompts)
+    }
+    return {uid: mx.stack(rows) for uid, rows in forced.logits.items()}, expected
+
+
+# Largest logit difference from mlx-lm's fp32 state, per stored state dtype; measured at most
+# 1.6e-6 (float32), 4.7e-4 (bfloat16) and 6.5e-5 (float16) over three seeds, logits up to 2.5.
+STATE_DTYPE_TOLERANCES: dict[MambaSsmCacheDtypeChoice, float] = {
+    "float32": 1e-4,
+    "bfloat16": 2e-3,
+    "float16": 3e-4,
+}
+
+# (stored state dtype, attention backend, decode graphs)
+STATE_DTYPE_CASES: list[tuple[MambaSsmCacheDtypeChoice, str, bool]] = [
+    ("float32", "metal", True),
+    ("bfloat16", "mlx", False),
+    ("bfloat16", "metal", False),
+    ("bfloat16", "metal", True),
+    ("float16", "metal", True),
+]
+
+
+@pytest.mark.parametrize(("state_dtype", "attention_backend", "command_graph"), STATE_DTYPE_CASES)
+def test_stored_state_dtype_logits_match_mlx_lm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    state_dtype: MambaSsmCacheDtypeChoice,
+    attention_backend: str,
+    command_graph: bool,
+) -> None:
+    model = build_reference(seed=11)
+    save_checkpoint(model, tmp_path, quantization=None)
+    logits, expected = forced_state_dtype_logits(
+        monkeypatch, tmp_path, model, state_dtype, attention_backend, command_graph
+    )
+    tolerance = STATE_DTYPE_TOLERANCES[state_dtype]
+    for uid, rows in logits.items():
+        assert rows.shape == expected[uid].shape == (STATE_DTYPE_STEPS, 128)
+        assert mx.allclose(rows, expected[uid], atol=tolerance, rtol=0).item(), uid
+
+
+@pytest.mark.parametrize("state_dtype", ["bfloat16", "float16"])
+def test_stored_state_dtype_replay_matches_eager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state_dtype: MambaSsmCacheDtypeChoice
+) -> None:
+    model = build_reference(seed=12)
+    save_checkpoint(model, tmp_path, quantization=None)
+    eager, _ = forced_state_dtype_logits(monkeypatch, tmp_path, model, state_dtype, "metal", False)
+    replayed, _ = forced_state_dtype_logits(
+        monkeypatch, tmp_path, model, state_dtype, "metal", True
+    )
+    for uid, rows in replayed.items():
+        assert mx.array_equal(rows, eager[uid]).item(), uid
 
 
 # (the text weights' prefix, the architecture, whether each layer's experts are stacked): a

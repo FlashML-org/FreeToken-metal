@@ -102,11 +102,10 @@ class KVCacheGroupSpec:
     # Every token's 3-axis rope position at its slot, once for the group's layers: a block's
     # key ropes at its first token's, which an earlier forward may have written (QSA, mrope).
     has_rope_positions: bool = False
-    # Per-slot state per layer (LINEAR); () when the type has none.
+    # Per-slot state per layer (LINEAR); () when the type has none. The conv state is stored in
+    # the engine's dtype, the recurrent state in its ssm_state_dtype.
     conv_shape: tuple[int, ...] = ()
     state_shape: tuple[int, ...] = ()
-    # The recurrent state's dtype; the conv state and K/V use the engine dtype.
-    state_dtype: mx.Dtype = mx.float32
     # Per-slot states of the model's own, once per slot (LINEAR).
     slot_states: tuple[SlotStateSpec, ...] = ()
 
@@ -121,11 +120,11 @@ class KVCacheGroupSpec:
         rope_bytes = 3 * mx.int32.size if self.has_rope_positions else 0
         return per_layer * self.num_layers + rope_bytes
 
-    def slot_bytes(self, dtype: mx.Dtype) -> int:
+    def slot_bytes(self, dtype: mx.Dtype, state_dtype: mx.Dtype) -> int:
         """Conv, recurrent and model state bytes per slot over the group's layers; 0 for paged
         K/V."""
         conv_bytes = math.prod(self.conv_shape) * dtype.size if self.conv_shape else 0
-        state_bytes = math.prod(self.state_shape) * self.state_dtype.size if self.state_shape else 0
+        state_bytes = math.prod(self.state_shape) * state_dtype.size if self.state_shape else 0
         extra_bytes = sum(state.nbytes(dtype) for state in self.slot_states)
         return (conv_bytes + state_bytes) * self.num_layers + extra_bytes
 

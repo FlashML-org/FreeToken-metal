@@ -15,7 +15,8 @@ no --moe-cpu-threads, --moe-cpu-layers, --moe-hybrid-max-fetch or --moe-prefill-
 --moe-victim-cache-gib is this engine's own; no --kv-reserve-tokens and no --moe-cache-auto:
 an offload without a cache size and auto's resident check keep the context, --num-token
 (FreeToken's --num-tokens, also --context-length), --max-seq-len or 64K tokens, before the
-experts. --api-key defaults to FTMETAL_API_KEY.
+experts. --api-key defaults to FTMETAL_API_KEY. --mamba-ssm-cache-dtype defaults to float32,
+not to FREETOKEN_MAMBA_SSM_DTYPE (no environment knob).
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from ftmetal.engine.config import (
     DEFAULT_RESERVED_CONTEXT_TOKENS,
     CacheTypeChoice,
     EngineConfig,
+    MambaSsmCacheDtypeChoice,
     MoeStrategyChoice,
     command_graph_from_env,
 )
@@ -67,6 +69,8 @@ TOOL_CALL_PARSER_CHOICES = (
 # FreeToken's strategies that compute experts on the CPU from host banks.
 HOST_MOE_STRATEGIES = ("cpu", "hybrid")
 MOE_STRATEGY_CHOICES = (*get_args(MoeStrategyChoice), *HOST_MOE_STRATEGIES)
+# FreeToken's short float dtype names, accepted beside the full ones.
+FLOAT_DTYPE_ALIASES = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +168,13 @@ def victim_cache_gib(value: str) -> float | Literal["auto"]:
         raise argparse.ArgumentTypeError(f"expected auto or a non-negative number, got {value}")
     else:
         return float(value)
+
+
+def float_dtype_name(value: str) -> str:
+    """The full name of fp32, fp16 and bf16, any other name lowercased (FreeToken's
+    float_dtype_name); the flag's choices then check it."""
+    name = value.lower()
+    return FLOAT_DTYPE_ALIASES.get(name, name)
 
 
 def memory_fraction(value: str) -> float:
@@ -423,6 +434,17 @@ def parse_args(argv: list[str], prog: str) -> ServerArgs:
         f"{CONVERSATION_SNAPSHOTS} per cached conversation, at least {CONVERSATION_SNAPSHOTS} "
         f"(default: {CONVERSATION_SNAPSHOTS} per running request, at least "
         f"{MIN_DEFAULT_LINEAR_STATE_CHECKPOINTS})",
+    )
+    parser.add_argument(
+        "--mamba-ssm-cache-dtype",
+        type=float_dtype_name,
+        choices=get_args(MambaSsmCacheDtypeChoice),
+        default=ServerArgs.mamba_ssm_cache_dtype,
+        help="storage dtype of the linear-attention (GDN) recurrent state; the conv state stays "
+        "in the model's dtype and the recurrence computes in fp32. bfloat16 and float16 halve "
+        "the state's memory and its decode traffic, at some precision cost on long outputs, "
+        "float16 the smaller one; "
+        "fp32, bf16 and fp16 are accepted too (default: %(default)s)",
     )
     parser.add_argument(
         "--attention-backend",
@@ -700,6 +722,7 @@ def parse_args(argv: list[str], prog: str) -> ServerArgs:
         cache_type=namespace.cache_type,
         swa_windows=namespace.swa_windows,
         linear_state_checkpoints=namespace.linear_state_checkpoints,
+        mamba_ssm_cache_dtype=namespace.mamba_ssm_cache_dtype,
         attention_backend=namespace.attention_backend,
         command_graph=not namespace.disable_command_graph and command_graph_from_env(),
         memory_ratio=namespace.memory_ratio,
@@ -724,12 +747,14 @@ def parse_args(argv: list[str], prog: str) -> ServerArgs:
 
 
 __all__ = [
+    "FLOAT_DTYPE_ALIASES",
     "HOST_MOE_STRATEGIES",
     "MOE_STRATEGY_CHOICES",
     "REASONING_PARSER_CHOICES",
     "TOOL_CALL_PARSER_CHOICES",
     "DeprecatedAlias",
     "ServerArgs",
+    "float_dtype_name",
     "infer_reasoning_parser",
     "infer_tool_call_parser",
     "memory_fraction",

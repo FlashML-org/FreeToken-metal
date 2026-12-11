@@ -5,8 +5,9 @@ ftmetal (paged QSA K/V and index keys, the GDN state pool with the PLE slot stat
 scheduler, overlap, decode replayed from CommandGraphs) run the same random weights: prefill
 logits must match and greedy decode must agree token for token, with prompts short enough
 for every query to attend every key and long enough for the block indexer to select,
-chunked, batched, and resumed from the prefix cache. The prompts hold eos ids, which restart
-the n-gram hash.
+chunked, batched, and resumed from the prefix cache, also with the GDN state stored in bf16 or
+fp16 (logits within the rounding's tolerance). The prompts hold eos ids, which restart the
+n-gram hash.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import numpy as np
 import pytest
 
 from ftmetal.core import SamplingParams
-from ftmetal.engine.config import EngineConfig
+from ftmetal.engine.config import MAMBA_SSM_CACHE_DTYPES, EngineConfig, MambaSsmCacheDtypeChoice
 from ftmetal.models.qwen4_exp.model import MAX_PLE_ROWS, Qwen4ExpForCausalLM
 from ftmetal.scheduler.scheduler import Scheduler
 from tiny_qwen4_model import (
@@ -41,6 +42,7 @@ def make_scheduler(
     num_pages: int = 512,
     command_graph: bool = True,
     max_running_req: int = 2,
+    mamba_ssm_cache_dtype: MambaSsmCacheDtypeChoice = "float32",
 ) -> Scheduler:
     config = EngineConfig(
         model_path=str(path),
@@ -51,6 +53,7 @@ def make_scheduler(
         num_page_override=num_pages,
         max_extend_tokens_override=max_extend_tokens,
         command_graph=command_graph,
+        mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
     )
     return Scheduler(config, eos_token_ids={127})
 
@@ -143,6 +146,41 @@ def test_prefill_logits_match_reference(
     assert forward_input is not None
     logits = scheduler.engine.model.forward(forward_input.batch)
     assert mx.allclose(logits[0], expected_logits[-1], atol=1e-4, rtol=1e-4)
+
+
+# (stored GDN state dtype, attention backend, logit tolerance): a 130-token prompt in 40-token
+# chunks, each resuming from the state the one before stored in that dtype; measured at most
+# 9.4e-5 (bfloat16) and 2.0e-5 (float16) over three seeds, logits up to 1.3.
+STATE_DTYPE_CASES: list[tuple[MambaSsmCacheDtypeChoice, str, float]] = [
+    ("bfloat16", "mlx", 5e-4),
+    ("bfloat16", "metal", 5e-4),
+    ("float16", "metal", 1e-4),
+]
+
+
+@pytest.mark.parametrize(("state_dtype", "attention_backend", "tolerance"), STATE_DTYPE_CASES)
+def test_chunked_prefill_over_a_stored_state_dtype_matches_reference(
+    tmp_path: Path, state_dtype: MambaSsmCacheDtypeChoice, attention_backend: str, tolerance: float
+) -> None:
+    weights = random_weights(seed=130)
+    save_checkpoint(weights, tmp_path)
+    prompt = make_prompt(130, 130)
+    expected_logits, _ = reference_greedy(weights, prompt, 1)
+    scheduler = make_scheduler(
+        tmp_path, 4, attention_backend, max_extend_tokens=40, mamba_ssm_cache_dtype=state_dtype
+    )
+    pool = scheduler.engine.ctx.linear_state_pool
+    assert pool is not None
+    assert pool.recurrent_states[0].dtype == MAMBA_SSM_CACHE_DTYPES[state_dtype]
+    scheduler.add_request(0, np.array(prompt, dtype=np.int32), SamplingParams(max_tokens=1))
+    while True:
+        forward_input = scheduler.schedule_next_batch()
+        assert forward_input is not None
+        if forward_input.batch.reqs[0].can_decode:
+            break
+        scheduler.process_last_data(scheduler.forward(forward_input))
+    logits = scheduler.engine.model.forward(forward_input.batch)
+    assert mx.allclose(logits[0], expected_logits[-1], atol=tolerance, rtol=0).item()
 
 
 # (attention backend, prompt lengths): two requests decoded together; one prefill batch of a

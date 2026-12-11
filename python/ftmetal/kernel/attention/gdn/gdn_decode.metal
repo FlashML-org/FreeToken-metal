@@ -2,7 +2,8 @@
 // the conv ring and the recurrent state pool. The {{...}} tokens are substituted
 // per configuration before compilation. Buffer slots: 0 conv_pool [S, KCONV, CONV_DIM]
 // (ring of the last KCONV inputs by position mod KCONV), 1 state_pool [S, HV, DV, DK]
-// fp32, 2 y [B, HV, DV], 3 conv_in [B, CONV_DIM], 4 conv_weight [CONV_DIM, KCONV],
+// in ST (fp32, bf16 or fp16; read into fp32, the recurrence runs in fp32, written back
+// rounded), 2 y [B, HV, DV], 3 conv_in [B, CONV_DIM], 4 conv_weight [CONV_DIM, KCONV],
 // 5 a [B, HV], 6 b [B, HV], 7 A_log [HV], 8 dt_bias [HV], 9 slots [B], 10 positions [B].
 // Grid: threadgroups (ceil(DV / ROWS_TG), HV, B) of NSG simdgroups; a simdgroup owns
 // one state row at a time, its 32 lanes split the DK columns.
@@ -21,6 +22,7 @@ using namespace metal;
 #define KEY_DIM (HK * DK)
 #define CONV_DIM (2 * KEY_DIM + HV * DV)
 typedef {{T}} T;
+typedef {{ST}} ST;
 
 constant float QK_NORM_EPS = 1e-6f;
 
@@ -51,7 +53,7 @@ inline float conv_at(
 
 [[kernel]] void gdn_decode(
     device T* conv_pool [[buffer(0)]],
-    device float* state_pool [[buffer(1)]],
+    device ST* state_pool [[buffer(1)]],
     device T* y [[buffer(2)]],
     device const T* conv_in [[buffer(3)]],
     device const T* conv_weight [[buffer(4)]],
@@ -116,12 +118,12 @@ inline float conv_at(
   for (int r = tile * ROWS_TG + sg; r < row_end; r += NSG) {
     const int cv = 2 * KEY_DIM + hv * DV + r;
     const float v = silu(conv_at(ring, conv_weight, float(x[cv]), cv, p));
-    device float* row = state_pool + ((size_t(slot) * HV + hv) * DV + r) * DK + ln * LPD;
+    device ST* row = state_pool + ((size_t(slot) * HV + hv) * DV + r) * DK + ln * LPD;
     float s[LPD];
     float kv = 0.0f;
 #if LPD % 4 == 0
     for (int i = 0; i < LPD / 4; ++i) {
-      const float4 loaded = *(device const float4*)(row + 4 * i) * decay;
+      const float4 loaded = float4(*(device const vec<ST, 4>*)(row + 4 * i)) * decay;
       s[4 * i] = loaded.x;
       s[4 * i + 1] = loaded.y;
       s[4 * i + 2] = loaded.z;
@@ -132,7 +134,7 @@ inline float conv_at(
     }
 #else
     for (int i = 0; i < LPD; ++i) {
-      s[i] = row[i] * decay;
+      s[i] = float(row[i]) * decay;
       kv += s[i] * k[i];
     }
 #endif
@@ -145,11 +147,12 @@ inline float conv_at(
     }
 #if LPD % 4 == 0
     for (int i = 0; i < LPD / 4; ++i) {
-      *(device float4*)(row + 4 * i) = float4(s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]);
+      *(device vec<ST, 4>*)(row + 4 * i) =
+          vec<ST, 4>(float4(s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]));
     }
 #else
     for (int i = 0; i < LPD; ++i) {
-      row[i] = s[i];
+      row[i] = ST(s[i]);
     }
 #endif
     out = simd_sum(out);
