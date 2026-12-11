@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 from ftmetal.core import SamplingParams
-from ftmetal.engine.config import EngineConfig
+from ftmetal.engine.config import EngineConfig, KVCacheDtypeChoice
 from ftmetal.models.qwen4_exp.model import MAX_PLE_ROWS, Qwen4ExpForCausalLM
 from ftmetal.scheduler.scheduler import Scheduler
 from tiny_qwen4_model import (
@@ -41,6 +41,7 @@ def make_scheduler(
     num_pages: int = 512,
     command_graph: bool = True,
     max_running_req: int = 2,
+    kv_cache_dtype: KVCacheDtypeChoice = "auto",
 ) -> Scheduler:
     config = EngineConfig(
         model_path=str(path),
@@ -51,6 +52,7 @@ def make_scheduler(
         num_page_override=num_pages,
         max_extend_tokens_override=max_extend_tokens,
         command_graph=command_graph,
+        kv_cache_dtype=kv_cache_dtype,
     )
     return Scheduler(config, eos_token_ids={127})
 
@@ -143,6 +145,52 @@ def test_prefill_logits_match_reference(
     assert forward_input is not None
     logits = scheduler.engine.model.forward(forward_input.batch)
     assert mx.allclose(logits[0], expected_logits[-1], atol=1e-4, rtol=1e-4)
+
+
+# Int8 K/V pools under QSA: a 130-token prompt in chunks of 64 whose queries select blocks,
+# the index keys staying unquantized. A code that rounds the other way moves a key or value
+# by 1/127 of its vector's peak, which bounds how far the backends drift apart; the rounding
+# itself keeps the logits near the unquantized reference.
+def test_int8_kv_cache_backends_agree_near_reference(tmp_path: Path) -> None:
+    weights = random_weights(seed=131)
+    save_checkpoint(weights, tmp_path)
+    prompt = make_prompt(131, 130)
+    expected_logits, _ = reference_greedy(weights, prompt, 1)
+    logits = {}
+    for backend in ("mlx", "metal"):
+        scheduler = make_scheduler(tmp_path, 4, backend, num_pages=1024, kv_cache_dtype="int8")
+        scheduler.add_request(0, np.array(prompt, dtype=np.int32), SamplingParams(max_tokens=1))
+        while True:
+            forward_input = scheduler.schedule_next_batch()
+            assert forward_input is not None
+            if forward_input.batch.reqs[0].can_decode:
+                break
+            scheduler.process_last_data(scheduler.forward(forward_input))
+        logits[backend] = scheduler.engine.model.forward(forward_input.batch)
+    assert mx.allclose(logits["metal"], logits["mlx"], atol=1e-3, rtol=1e-3)
+    assert mx.allclose(logits["metal"][0], expected_logits[-1], atol=2e-2, rtol=2e-2)
+
+
+# Replayed decode steps write and read the int8 pools and their scales as the eager ones do.
+def test_int8_kv_cache_replay_matches_eager_decode(tmp_path: Path) -> None:
+    weights = random_weights(seed=132)
+    save_checkpoint(weights, tmp_path)
+    prompt = make_prompt(132, 130)
+    replayed, eager = (
+        greedy(
+            make_scheduler(
+                tmp_path,
+                4,
+                "metal",
+                num_pages=1024,
+                command_graph=command_graph,
+                kv_cache_dtype="int8",
+            ),
+            prompt,
+        )
+        for command_graph in (True, False)
+    )
+    assert replayed == eager
 
 
 # (attention backend, prompt lengths): two requests decoded together; one prefill batch of a

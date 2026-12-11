@@ -12,7 +12,9 @@ per-length metadata's results. Sliding-window attention runs on a window pool wh
 back only the keys a step's windows reach; every other full slot maps to the sentinel,
 which holds huge keys and values like every unused window slot, and the reference attends
 over the whole row under the window mask. Learned sinks join each softmax's denominator, in decode
-and prefill, full and windowed, against the reference and the MLX backend.
+and prefill, full and windowed, against the reference and the MLX backend. An int8 pool holds
+the same rows as codes and scales; the reference attends the codes times their scales in fp32,
+which is what both backends read.
 """
 
 from __future__ import annotations
@@ -47,16 +49,19 @@ TOLERANCE = {mx.bfloat16: 2**-7, mx.float32: 1e-5}
 # reference, where flash-prefill stays within one ulp).
 PREFILL_MLX_TOLERANCE = {mx.bfloat16: 2**-5, mx.float32: 2e-5}
 # A replayed graph's page-table width (the engine's default context), and its batches:
-# keys per request and the dummy rows that pad the batch to its graph's size.
+# keys per request, the dummy rows that pad the batch to its graph's size, and the pool's
+# K/V dtype.
 REPLAY_MAX_SEQ_LEN = 262144
 REPLAY_BATCHES = [
-    ([64], 0),
-    ([300], 0),
-    ([2048], 0),
-    ([8192], 0),
-    ([32768], 0),
-    ([5, 300, 32768, 2049], 0),
-    ([2049, 7, 300], 1),
+    ([64], 0, mx.bfloat16),
+    ([300], 0, mx.bfloat16),
+    ([2048], 0, mx.bfloat16),
+    ([8192], 0, mx.bfloat16),
+    ([32768], 0, mx.bfloat16),
+    ([5, 300, 32768, 2049], 0, mx.bfloat16),
+    ([2049, 7, 300], 1, mx.bfloat16),
+    ([5, 300, 32768, 2049], 0, mx.int8),
+    ([2049, 7, 300], 1, mx.int8),
 ]
 WINDOW_FULL_SLOTS = 16384
 
@@ -73,13 +78,19 @@ class Case:
     dtype: mx.Dtype = mx.bfloat16
     window: int | None = None
     has_sinks: bool = False
+    kv_int8: bool = False
 
     def __str__(self) -> str:
         lens = "+".join(f"{c}:{e}" for c, e in zip(self.cached_lens, self.extend_lens))
         label = f"{lens}-D{self.head_dim}-heads{self.num_heads}:{self.num_kv_heads}"
         label += "-bf16" if self.dtype == mx.bfloat16 else "-fp32"
         label += "-sinks" if self.has_sinks else ""
+        label += "-int8" if self.kv_int8 else ""
         return label if self.window is None else f"{label}-W{self.window}"
+
+    @property
+    def kv_dtype(self) -> mx.Dtype:
+        return mx.int8 if self.kv_int8 else self.dtype
 
     def attn_spec(self) -> AttentionSpec | None:
         if not self.has_sinks:
@@ -134,6 +145,19 @@ FULL_CASES = [
     Case(*EIGHT, 128, num_heads=32, num_kv_heads=4, has_sinks=True),
     Case(*ONE_LONG, 128, num_heads=32, num_kv_heads=4, dtype=mx.float32, has_sinks=True),
     Case((0, 2049, 7), (100, 33, 1), 128, num_heads=32, num_kv_heads=4, has_sinks=True),
+    # Int8 pools. Decode takes keys in blocks of 32: every decode plan, slices that end
+    # inside a block, one key. Prefill: unequal requests, a long chunk beside a long prefix.
+    Case(*EIGHT, 128, kv_int8=True),
+    Case(*ONE_LONG, 128, num_heads=32, num_kv_heads=4, dtype=mx.float32, kv_int8=True),
+    Case(*EIGHT, 256, kv_int8=True),
+    Case(*SHORT_MIX, 256, dtype=mx.float32, kv_int8=True),
+    Case(*ONE_LONG, 256, num_heads=8, num_kv_heads=1, kv_int8=True),
+    Case(*EIGHT, 512, kv_int8=True),
+    Case(*SHORT_MIX, 512, dtype=mx.float32, kv_int8=True),
+    Case(*EIGHT, 128, num_heads=32, num_kv_heads=4, has_sinks=True, kv_int8=True),
+    Case((0, 2049, 7), (100, 33, 1), 256, kv_int8=True),
+    Case((5000, 0), (64, 2048), 512, kv_int8=True),
+    Case((300,), (2,), 128, dtype=mx.float32, kv_int8=True),
 ]
 # Gemma4's window layers: D 256, 16 query heads over 8 kv heads.
 WINDOW_CASES = [
@@ -151,6 +175,11 @@ WINDOW_CASES = [
     # Learned sinks at Flint's window layers.
     Case(*AROUND_1024, 128, num_heads=32, num_kv_heads=4, window=513, has_sinks=True),
     Case(*ACROSS, 128, num_heads=32, num_kv_heads=4, window=513, has_sinks=True),
+    # Int8 window pools: decode and prefill at Gemma4's window layers, a window inside a block.
+    Case(*AROUND_1024, 256, num_kv_heads=8, window=1024, kv_int8=True),
+    Case(*AROUND_SEVEN, 256, num_kv_heads=8, dtype=mx.float32, window=7, kv_int8=True),
+    Case(*ACROSS, 256, num_kv_heads=8, window=1024, kv_int8=True),
+    Case(*FAR_TURN, 128, num_heads=8, num_kv_heads=1, dtype=mx.float32, window=7, kv_int8=True),
 ]
 
 
@@ -232,6 +261,7 @@ def filled_pool(
     dtype: mx.Dtype,
     table_width: int,
     extend_lens: list[int] | None = None,
+    kv_dtype: mx.Dtype | None = None,
 ) -> tuple[MHAKVCache, np.ndarray, Batch]:
     """A pool holding random keys and values for each request's slots, UNREAD_VALUE elsewhere.
 
@@ -246,6 +276,7 @@ def filled_pool(
         num_pages=num_pages + 1,
         page_size=PAGE_SIZE,
         dtype=dtype,
+        kv_dtype=kv_dtype,
     )
     page_table = np.full((len(seq_lens) + 1, table_width), num_pages * PAGE_SIZE, dtype=np.int32)
     if extend_lens is None:
@@ -262,6 +293,13 @@ def filled_pool(
     values = mx.where(mx.array(is_key), values, UNREAD_VALUE).astype(dtype)
     kv_cache.store_kv(keys, values, mx.arange(num_tokens, dtype=mx.int32), layer_id=0)
     return kv_cache, page_table, batch
+
+
+def pool_values(pool: MHAKVCache) -> tuple[mx.array, mx.array]:
+    """The pool's K and V rows in fp32, an int8 pool's as codes times their scales."""
+    k, v = pool.k_cache(0).astype(mx.float32), pool.v_cache(0).astype(mx.float32)
+    kv_scale = pool.kv_scale_cache(0)
+    return (k, v) if kv_scale is None else (k * kv_scale[..., 0:1], v * kv_scale[..., 1:2])
 
 
 def max_row_error(out: mx.array, reference: mx.array) -> float:
@@ -283,6 +321,7 @@ def test_step_matches_reference_and_mlx_backend(case: Case) -> None:
         case.dtype,
         max(seq_lens) + PAGE_SIZE,
         extend_lens,
+        case.kv_dtype,
     )
     (spec,) = config.kv_cache_group_specs()
     metal_backend = FullAttnMetalBackend(config, spec, kv_cache, page_table, PAGE_SIZE)
@@ -299,7 +338,7 @@ def test_step_matches_reference_and_mlx_backend(case: Case) -> None:
     out = metal_backend.forward(q, k, v, 0, batch, attn_spec)
     # The MLX backend stores the same rows again, then reads the same pool.
     expected = mlx_backend.forward(q, k, v, 0, batch, attn_spec)
-    pools = (kv_cache.k_cache(0), kv_cache.v_cache(0), metadata.page_table)
+    pools = (*pool_values(kv_cache), metadata.page_table)
     scale = case.head_dim**-0.5
     if batch.is_decode:
         reference = flash_decode_ref(q, *pools, metadata.seq_lens, PAGE_SIZE, scale, sinks)
@@ -314,14 +353,16 @@ def test_step_matches_reference_and_mlx_backend(case: Case) -> None:
     assert max_row_error(out, expected) < mlx_tolerance
 
 
-@pytest.mark.parametrize(("seq_lens", "num_dummies"), REPLAY_BATCHES)
-def test_replay_metadata_matches_reference_and_eager(seq_lens: list[int], num_dummies: int) -> None:
+@pytest.mark.parametrize(("seq_lens", "num_dummies", "kv_dtype"), REPLAY_BATCHES)
+def test_replay_metadata_matches_reference_and_eager(
+    seq_lens: list[int], num_dummies: int, kv_dtype: mx.Dtype
+) -> None:
     num_heads, num_kv_heads, head_dim = 16, 2, 256
     size = len(seq_lens)
     config = attention_config(num_heads, num_kv_heads, head_dim)
     mx.random.seed(size + num_dummies)
     kv_cache, page_table, batch = filled_pool(
-        seq_lens, num_kv_heads, head_dim, mx.bfloat16, REPLAY_MAX_SEQ_LEN
+        seq_lens, num_kv_heads, head_dim, mx.bfloat16, REPLAY_MAX_SEQ_LEN, kv_dtype=kv_dtype
     )
     (spec,) = config.kv_cache_group_specs()
     backend = FullAttnMetalBackend(config, spec, kv_cache, page_table, PAGE_SIZE)
@@ -339,8 +380,7 @@ def test_replay_metadata_matches_reference_and_eager(seq_lens: list[int], num_du
     replayed = backend.forward(q, k, v, 0, batch)[:size]
     reference = flash_decode_ref(
         q[:size],
-        kv_cache.k_cache(0),
-        kv_cache.v_cache(0),
+        *pool_values(kv_cache),
         metadata.page_table,
         metadata.seq_lens,
         PAGE_SIZE,
@@ -359,6 +399,7 @@ def window_pool(
     head_dim: int,
     dtype: mx.Dtype,
     window: int,
+    kv_dtype: mx.Dtype | None = None,
 ) -> tuple[SWAKVCache, np.ndarray, Batch]:
     """A window pool backing each request's keys from its window start on, random rows in
     those slots and UNREAD_VALUE in every other slot (the sentinel included); the page table
@@ -373,7 +414,7 @@ def window_pool(
     )
     seq_lens = [c + e for c, e in zip(cached_lens, extend_lens)]
     num_swa_tokens = sum(seq_lens) + SPARE_PAGES
-    pool = SWAKVCache(spec, num_swa_tokens, WINDOW_FULL_SLOTS, dtype)
+    pool = SWAKVCache(spec, num_swa_tokens, WINDOW_FULL_SLOTS, dtype, kv_dtype)
     rng = np.random.default_rng(sum(seq_lens) + window)
     full_slots = rng.permutation(WINDOW_FULL_SLOTS - 1).astype(np.int32)
     page_table = np.full((len(seq_lens) + 1, max(seq_lens)), WINDOW_FULL_SLOTS - 1, np.int32)
@@ -424,8 +465,7 @@ def window_reference(
         table[i, : len(row)] = row
     return flash_prefill_ref(
         q,
-        pool.k_cache(0),
-        pool.v_cache(0),
+        *pool_values(pool),
         mx.array(table),
         extend_lens,
         cached_lens,
@@ -460,7 +500,13 @@ def test_window_step_matches_reference_and_mlx_backend(case: Case) -> None:
     assert case.window is not None
     mx.random.seed(sum(cached_lens) + case.window + case.head_dim)
     pool, page_table, batch = window_pool(
-        cached_lens, extend_lens, case.num_kv_heads, case.head_dim, case.dtype, case.window
+        cached_lens,
+        extend_lens,
+        case.num_kv_heads,
+        case.head_dim,
+        case.dtype,
+        case.window,
+        case.kv_dtype,
     )
     metal_backend, mlx_backend = window_backends(pool, page_table, case.num_heads, case.head_dim)
     metal_backend.prepare_metadata(batch)

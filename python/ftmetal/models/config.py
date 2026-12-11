@@ -114,10 +114,13 @@ class KVCacheGroupSpec:
     def num_layers(self) -> int:
         return len(self.layer_ids)
 
-    def token_bytes(self, dtype: mx.Dtype) -> int:
+    def token_bytes(self, dtype: mx.Dtype, kv_dtype: mx.Dtype) -> int:
         """K, V and index key bytes per token over the group's layers, and its rope position;
-        0 for per-slot state."""
-        per_layer = (2 * self.num_kv_heads * self.head_dim + self.index_head_dim) * dtype.size
+        0 for per-slot state. K and V are stored in kv_dtype, int8 codes with an fp32 scale per
+        vector; the index keys stay in dtype."""
+        kv_bytes = 2 * self.num_kv_heads * self.head_dim * kv_dtype.size
+        scale_bytes = 2 * self.num_kv_heads * mx.float32.size if kv_dtype == mx.int8 else 0
+        per_layer = kv_bytes + scale_bytes + self.index_head_dim * dtype.size
         rope_bytes = 3 * mx.int32.size if self.has_rope_positions else 0
         return per_layer * self.num_layers + rope_bytes
 

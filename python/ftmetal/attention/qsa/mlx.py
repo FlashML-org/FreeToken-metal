@@ -36,20 +36,19 @@ class QSAMLXBackend(QSAAttnBackend, FullAttnMLXBackend):
     def sparse_decode(
         self, q: mx.array, index_queries: mx.array, layer_id: int, metadata: FullAttnMetadata
     ) -> mx.array:
-        k_cache = self.kvcache.k_cache(layer_id)
-        v_cache = self.kvcache.v_cache(layer_id)
         slots = self.token_slots(metadata)
         num_tokens, num_heads, head_dim = q.shape
         outputs = []
         for i, seq_len in enumerate(metadata.seq_lens_host):
             row_slots = slots[i, :seq_len]
+            keys, values = self.kvcache.kv_rows(layer_id, row_slots)
             visible = self.visible_keys(
                 index_queries[i : i + 1], row_slots, mx.array([seq_len]), layer_id
             )
             out = mx.fast.scaled_dot_product_attention(
                 q[i : i + 1].transpose(1, 0, 2)[None],
-                k_cache[row_slots].transpose(1, 0, 2)[None],
-                v_cache[row_slots].transpose(1, 0, 2)[None],
+                keys.transpose(1, 0, 2)[None],
+                values.transpose(1, 0, 2)[None],
                 scale=self.scale,
                 mask=visible[None, None],
             )
@@ -60,8 +59,6 @@ class QSAMLXBackend(QSAAttnBackend, FullAttnMLXBackend):
     def sparse_prefill(
         self, q: mx.array, index_queries: mx.array, layer_id: int, metadata: FullAttnMetadata
     ) -> mx.array:
-        k_cache = self.kvcache.k_cache(layer_id)
-        v_cache = self.kvcache.v_cache(layer_id)
         slots = self.token_slots(metadata)
         outputs = []
         start = 0
@@ -69,14 +66,15 @@ class QSAMLXBackend(QSAAttnBackend, FullAttnMLXBackend):
             seq_len = metadata.seq_lens_host[i]
             cached_len = metadata.cached_lens_host[i]
             row_slots = slots[i, :seq_len]
+            keys, values = self.kvcache.kv_rows(layer_id, row_slots)
             query_ends = mx.arange(cached_len + 1, seq_len + 1, dtype=mx.int32)
             visible = self.visible_keys(
                 index_queries[start : start + extend_len], row_slots, query_ends, layer_id
             )
             out = mx.fast.scaled_dot_product_attention(
                 q[start : start + extend_len].transpose(1, 0, 2)[None],
-                k_cache[row_slots].transpose(1, 0, 2)[None],
-                v_cache[row_slots].transpose(1, 0, 2)[None],
+                keys.transpose(1, 0, 2)[None],
+                values.transpose(1, 0, 2)[None],
                 scale=self.scale,
                 mask=visible[None, None],
             )

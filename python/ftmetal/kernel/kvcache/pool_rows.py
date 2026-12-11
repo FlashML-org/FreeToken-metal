@@ -28,4 +28,25 @@ def kv_write(
     return k_cache, v_cache
 
 
-__all__ = ["copy_rows", "kv_write", "scatter_rows", "zero_rows"]
+def kv_write_int8(
+    k_cache: mx.array,
+    v_cache: mx.array,
+    kv_scale: mx.array,
+    k: mx.array,
+    v: mx.array,
+    out_loc: mx.array,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """kv_write into int8 caches [slots, Hkv, D]: each [D] vector is stored as codes
+    round(x / scale) with its own scale = max |x| / 127, the (K, V) scales at kv_scale
+    [slots, Hkv, 2] fp32; returns the three pools."""
+    k_cache, v_cache, kv_scale = _C.kv_write_int8(k_cache, v_cache, kv_scale, k, v, out_loc)
+    return k_cache, v_cache, kv_scale
+
+
+__all__ = [
+    "copy_rows",
+    "kv_write",
+    "kv_write_int8",
+    "scatter_rows",
+    "zero_rows",
+]

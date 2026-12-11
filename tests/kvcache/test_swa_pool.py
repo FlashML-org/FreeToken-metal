@@ -4,6 +4,7 @@ and the SWA radix cache's pool of whole windows refuses to drop below the runnin
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Literal, NamedTuple
 
 import mlx.core as mx
@@ -118,6 +119,14 @@ def test_kv_cost_prices_what_from_spec_allocates() -> None:
         # The mapping covers the FULL pool's slots, dummy page included.
         assert len(swa_pool.full_to_swa) == full_pool.num_tokens
         assert full_pool.num_tokens == (num_pages + 1) * case.page_size
+
+
+def test_int8_kv_cost_prices_what_from_spec_allocates() -> None:
+    config = replace(sizing_config("radix", 1, None), kv_cache_dtype="int8")
+    cost = pool_costs((FULL_SPEC, SPEC), config)[AttnType.SWA]
+    swa_pool = create_pools((FULL_SPEC, SPEC), config, 10)[AttnType.SWA]
+    assert isinstance(swa_pool, SWAKVCache) and swa_pool.kv_dtype == mx.int8
+    assert cost == (0, sum(array.nbytes for array in swa_pool.arrays()))
 
 
 def test_too_few_windows_name_the_fewest_that_hold_the_floor() -> None:

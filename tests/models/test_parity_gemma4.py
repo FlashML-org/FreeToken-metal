@@ -40,7 +40,7 @@ from ftmetal.attention.full.common import FullAttnBackend
 from ftmetal.attention.metadata import AttnType
 from ftmetal.cli import run_pack
 from ftmetal.core import SamplingParams
-from ftmetal.engine.config import EngineConfig
+from ftmetal.engine.config import EngineConfig, KVCacheDtypeChoice
 from ftmetal.engine.sample import BatchSamplingArgs
 from ftmetal.kvcache.mha_pool import MHAKVCache
 from ftmetal.kvcache.swa_pool import SWAKVCache
@@ -263,6 +263,7 @@ def make_scheduler(
     max_extend_tokens: int = 64,
     cache_type: Literal["naive", "radix"] = "radix",
     dtype: mx.Dtype = mx.float32,
+    kv_cache_dtype: KVCacheDtypeChoice = "auto",
 ) -> Scheduler:
     config = EngineConfig(
         model_path=str(path),
@@ -273,6 +274,7 @@ def make_scheduler(
         num_page_override=64,
         max_extend_tokens_override=max_extend_tokens,
         cache_type=cache_type,
+        kv_cache_dtype=kv_cache_dtype,
     )
     return Scheduler(config, eos_token_ids={EOS})
 
@@ -357,6 +359,31 @@ def test_prefill_logits_match_mlx_lm(tmp_path: Path, attention_backend: str, moe
     expected_logits, _ = reference_greedy(model, prompt, 1)
     logits = prefill_logits(make_scheduler(tmp_path, 1, attention_backend), prompt)
     assert mx.allclose(logits, expected_logits[-1], atol=1e-4, rtol=1e-4)
+
+
+# Int8 K/V pools, global and window: chunks of 12 put window starts inside chunks, and the
+# 37th token is a chunk of its own on the decode path. The backends read the same codes up
+# to the ones that round the other way; no reference here, since this model's post-norm scale
+# of 8 puts its scores in the hundreds, where 8-bit keys move the logits by tenths.
+@pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
+def test_int8_kv_cache_backends_agree(tmp_path: Path, moe: bool) -> None:
+    model = build_reference(seed=15, moe=moe)
+    save_checkpoint(model, tmp_path, moe, quantization=None)
+    prompt = random_prompt(7, 37)
+    logits = {}
+    for backend in ("mlx", "metal"):
+        scheduler = make_scheduler(
+            tmp_path, 1, backend, max_extend_tokens=12, kv_cache_dtype="int8"
+        )
+        scheduler.add_request(0, np.array(prompt, dtype=np.int32), SamplingParams(max_tokens=1))
+        while True:
+            forward_input = scheduler.schedule_next_batch()
+            assert forward_input is not None
+            if forward_input.batch.reqs[0].can_decode:
+                break
+            scheduler.process_last_data(scheduler.forward(forward_input))
+        logits[backend] = scheduler.engine.model.forward(forward_input.batch)
+    assert mx.allclose(logits["metal"], logits["mlx"], atol=5e-2, rtol=5e-2)
 
 
 @pytest.mark.parametrize("attention_backend", ["mlx", "metal"])

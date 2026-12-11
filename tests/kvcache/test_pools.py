@@ -1,9 +1,11 @@
 """Pool contracts: in-place stores land where the page table says, slots recycle cleanly,
 the GDN state pool holds the slots its cache type needs, and every pool family's kv_cost
-prices exactly what its from_spec allocates."""
+prices exactly what its from_spec allocates. An int8 pool reads back each stored vector
+within half a code of its own scale."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Literal, NamedTuple
 
 import mlx.core as mx
@@ -73,11 +75,52 @@ def test_qsa_pool_rope_positions() -> None:
     assert pool.rope_positions is not None
     assert mx.array_equal(pool.rope_positions[out_loc], positions.T)
     assert sum(array.nbytes for array in pool.arrays()) == pool.num_tokens * spec.token_bytes(
-        mx.float16
+        mx.float16, mx.float16
     )
     replayed = [array + 1 for array in pool.arrays()]
     pool.set_arrays(replayed)
     assert all(mx.array_equal(a, b) for a, b in zip(pool.arrays(), replayed, strict=True))
+
+
+def test_int8_pool_reads_back_rounded_rows() -> None:
+    spec = KVCacheGroupSpec(
+        name="qsa",
+        attn_type=AttnType.QSA,
+        layer_ids=(3, 7),
+        num_kv_heads=2,
+        head_dim=32,
+        index_head_dim=8,
+        index_block_size=4,
+        index_topk_blocks=2,
+    )
+    pool = QSAKVCache(
+        num_kv_heads=2,
+        num_layers=2,
+        head_dim=32,
+        index_head_dim=8,
+        num_pages=5,
+        page_size=4,
+        dtype=mx.float32,
+        layer_ids=(3, 7),
+        kv_dtype=mx.int8,
+    )
+    k = (5 * mx.random.normal((3, 2, 32))).astype(mx.float32)
+    v = mx.random.normal((3, 2, 32)).astype(mx.float32)
+    out_loc = mx.array([9, 2, 19], dtype=mx.int32)
+    pool.store_kv(k, v, out_loc, layer_id=7)
+    assert pool.k_cache(7).dtype == pool.v_cache(7).dtype == mx.int8
+    for stored, rows in zip(pool.kv_rows(7, out_loc), (k, v)):
+        half_code = mx.abs(rows).max(axis=-1, keepdims=True) / 254
+        assert stored.dtype == mx.float32
+        assert mx.all(mx.abs(stored - rows) <= half_code * 1.001).item()
+    assert not mx.any(pool.k_cache(3)).item()
+    assert sum(array.nbytes for array in pool.arrays()) == pool.num_tokens * spec.token_bytes(
+        mx.float32, mx.int8
+    )
+    replayed = [array + 1 for array in pool.arrays()]
+    pool.set_arrays(replayed)
+    assert all(mx.array_equal(a, b) for a, b in zip(pool.arrays(), replayed, strict=True))
+    assert mx.array_equal(pool.kv_scale_cache(7), replayed[5])
 
 
 def test_linear_state_pool_alloc_clear_copy_free() -> None:
@@ -160,6 +203,30 @@ def test_kv_cost_prices_what_from_spec_allocates() -> None:
             AttnType.LINEAR: costs[AttnType.LINEAR].fixed_bytes,
         }, case.label
         assert costs[AttnType.FULL].fixed_bytes == costs[AttnType.LINEAR].bytes_per_page == 0
+
+
+def test_int8_kv_cost_prices_what_from_spec_allocates() -> None:
+    specs = parse_config(TINY_TEXT_CONFIG).kv_cache_group_specs()
+    num_pages = 10
+    config = replace(slot_config("radix", 2, None), kv_cache_dtype="int8")
+    costs = pool_costs(specs, config)
+    full_pool = create_pools(specs, config, num_pages)[AttnType.FULL]
+    allocated = sum(array.nbytes for array in full_pool.arrays())
+    assert allocated == (num_pages + 1) * costs[AttnType.FULL].bytes_per_page
+    assert (
+        costs[AttnType.FULL].bytes_per_page
+        < pool_costs(specs, slot_config("radix", 2, None))[AttnType.FULL].bytes_per_page
+    )
+
+
+def test_kv_cache_dtype_names_what_the_pools_store() -> None:
+    bf16 = EngineConfig(model_path="unused")
+    assert bf16.kv_dtype == mx.bfloat16
+    assert replace(bf16, kv_cache_dtype="bf16").kv_dtype == mx.bfloat16
+    assert replace(bf16, kv_cache_dtype="int8").kv_dtype == mx.int8
+    assert slot_config("radix", 2, None).kv_dtype == mx.float16
+    with pytest.raises(ValueError, match="bf16 needs a bf16 model"):
+        replace(slot_config("radix", 2, None), kv_cache_dtype="bf16")
 
 
 def test_fewer_snapshots_than_one_conversation_are_refused() -> None:

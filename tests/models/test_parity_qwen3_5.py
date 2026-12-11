@@ -21,7 +21,7 @@ from mlx_lm.models import qwen3_5 as reference
 from pydantic import JsonValue
 
 from ftmetal.core import SamplingParams
-from ftmetal.engine.config import CacheTypeChoice, EngineConfig
+from ftmetal.engine.config import CacheTypeChoice, EngineConfig, KVCacheDtypeChoice
 from ftmetal.message.backend import UserMsg
 from ftmetal.message.tokenizer import TokenizeMsg
 from ftmetal.models.qwen3_5_moe.model import Qwen3_5MoeForCausalLM
@@ -46,6 +46,7 @@ def make_scheduler(
     max_seq_len: int | None = None,
     cache_type: CacheTypeChoice = "radix",
     dtype: mx.Dtype = mx.float32,
+    kv_cache_dtype: KVCacheDtypeChoice = "auto",
 ) -> Scheduler:
     config = EngineConfig(
         model_path=str(path),
@@ -57,6 +58,7 @@ def make_scheduler(
         num_page_override=num_pages,
         max_extend_tokens_override=max_extend_tokens,
         cache_type=cache_type,
+        kv_cache_dtype=kv_cache_dtype,
     )
     return Scheduler(config, eos_token_ids={127})
 
@@ -154,6 +156,32 @@ def test_chunked_long_prefill_metal_matches_mlx_backend(tmp_path: Path) -> None:
         tokens[backend] = decode_scheduler.generate(np.array(prompt, dtype=np.int32), params)
     assert mx.allclose(logits["metal"], logits["mlx"], atol=1e-4, rtol=1e-4)
     assert tokens["metal"] == tokens["mlx"]
+
+
+# Int8 K/V pools: a 129-token prompt in chunks of 64, 64 and 1, so the logits come from
+# flash-decode (the last chunk) over keys that flash-prefill attended. A code that rounds
+# the other way moves a key or value by 1/127 of its vector's peak, which bounds how far the
+# backends drift apart; the rounding itself keeps the logits near the unquantized reference.
+def test_int8_kv_cache_backends_agree_near_mlx_lm(tmp_path: Path) -> None:
+    model = build_reference(seed=11)
+    save_checkpoint(model, tmp_path, quantization=None)
+    prompt = [int(t) for t in np.random.default_rng(11).integers(1, 120, size=129)]
+    expected_logits, _ = reference_greedy(model, prompt, 1)
+    logits = {
+        backend: last_chunk_logits(
+            make_scheduler(
+                tmp_path,
+                page_size=1,
+                attention_backend=backend,
+                num_pages=160,
+                kv_cache_dtype="int8",
+            ),
+            prompt,
+        )
+        for backend in ("mlx", "metal")
+    }
+    assert mx.allclose(logits["metal"], logits["mlx"], atol=1e-3, rtol=1e-3)
+    assert mx.allclose(logits["metal"][0], expected_logits[-1], atol=2e-2, rtol=2e-2)
 
 
 def test_two_requests_batched_match_single(tmp_path: Path) -> None:

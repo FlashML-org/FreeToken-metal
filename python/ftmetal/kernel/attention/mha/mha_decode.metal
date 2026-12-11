@@ -14,6 +14,12 @@
 // mha_decode_merge, grid (32 * G, HKV, B): one simdgroup per (request, query head) merges
 // the request's partials by log-sum-exp. With SINKS each query head's learned logit (buffer 5,
 // [HKV * G], unscaled) joins the softmax's denominator only.
+// With KV_INT8 the pools hold int8 codes and buffer 9 each vector's (K, V) scales. A simdgroup
+// then takes 32 keys at a time: each lane scores its own key against the staged queries, so a
+// head's 32 scores meet in one softmax update, and the lanes then split the head dim over the
+// block's values, scaled as they are loaded. Twice the arithmetic per byte makes the per-key
+// loop compute-bound on codes (35-49% of the M4 Pro's memory bandwidth at 128k keys, against
+// 56-60% in blocks).
 #include <metal_stdlib>
 using namespace metal;
 
@@ -29,6 +35,7 @@ using namespace metal;
 #define MAX_PARTITIONS {{MAX_PARTITIONS}}
 #define MIN_THREADGROUPS {{MIN_THREADGROUPS}}
 #define SINKS {{SINKS}}
+#define KV_INT8 {{KV_INT8}}
 #define LPD (D / 32)
 #define VW (LPD % 4 == 0 ? 4 : 2)
 #define NV (LPD / VW)
@@ -38,6 +45,24 @@ typedef {{STAGE_T}} StageT;
 using InVec = vec<T, VW>;
 using FloatVec = vec<float, VW>;
 using AccVec = vec<AccT, VW>;
+#if KV_INT8
+typedef char KvT;
+using CodeVec = vec<char, VW>;
+#define KV_SCALE_ARG , device const float* kv_scale [[buffer(9)]]
+// Partitions and simdgroup slices are whole blocks, so only a request's last block runs short.
+#define SLICE_KEYS 32
+
+// Codes as floats, exact: code + 128 goes into the mantissa of 2^23. An int to float
+// conversion of a char vector runs several times slower.
+inline FloatVec code_values(CodeVec codes) {
+  const vec<uint, VW> biased = vec<uint, VW>(as_type<vec<uchar, VW>>(codes)) ^ 0x80u;
+  return as_type<FloatVec>(biased | 0x4B000000u) - 8388736.0f;
+}
+#else
+typedef T KvT;
+#define KV_SCALE_ARG
+#define SLICE_KEYS 1
+#endif
 
 // The host's partition count (kernel/attention/mha/mha_decode.py) for max_seqlen_k = seq_len, capped at
 // the grid's.
@@ -54,17 +79,18 @@ inline uint request_partitions(uint seq_len, uint batch_size, uint grid_partitio
 
 // Buffers: 0 q [B, HKV * G, D], 1 k_cache / 2 v_cache [num_pages * BS, HKV, D],
 // 3 page_table [B, max_pages] int32, 4 seq_lens [B] int32, 5 part_acc [B, HKV, P, G, D]
-// fp32, 6 part_ml [B, HKV, P, G, 2] fp32, 7 max_pages, 8 scale * log2(e).
+// fp32, 6 part_ml [B, HKV, P, G, 2] fp32, 7 max_pages, 8 scale * log2(e), 9 kv_scale
+// [num_pages * BS, HKV, 2] fp32 (KV_INT8 only, the pools then int8).
 [[kernel, max_total_threads_per_threadgroup(NSG * 32)]] void mha_decode_partials(
     device const T* q [[buffer(0)]],
-    device const T* k_cache [[buffer(1)]],
-    device const T* v_cache [[buffer(2)]],
+    device const KvT* k_cache [[buffer(1)]],
+    device const KvT* v_cache [[buffer(2)]],
     device const int* page_table [[buffer(3)]],
     device const int* seq_lens [[buffer(4)]],
     device float* part_acc [[buffer(5)]],
     device float* part_ml [[buffer(6)]],
     constant const int& max_pages [[buffer(7)]],
-    constant const float& scale_log2e [[buffer(8)]],
+    constant const float& scale_log2e [[buffer(8)]] KV_SCALE_ARG,
     uint3 tgpig [[threadgroup_position_in_grid]],
     uint3 tptg [[threadgroups_per_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -79,7 +105,8 @@ inline uint request_partitions(uint seq_len, uint batch_size, uint grid_partitio
     return;
   }
   const size_t part_row = ((size_t)b * HKV + kv_head) * tptg.x + partition;
-  const uint per_part = (seq_len + num_partitions - 1) / num_partitions;
+  const uint per_part =
+      ((seq_len + num_partitions - 1) / num_partitions + SLICE_KEYS - 1) / SLICE_KEYS * SLICE_KEYS;
   const uint t0 = partition * per_part;
   const uint t1 = min(seq_len, t0 + per_part);
   if (t0 >= t1) {
@@ -91,7 +118,7 @@ inline uint request_partitions(uint seq_len, uint batch_size, uint grid_partitio
     }
     return;
   }
-  const uint per_sg = (t1 - t0 + NSG - 1) / NSG;
+  const uint per_sg = ((t1 - t0 + NSG - 1) / NSG + SLICE_KEYS - 1) / SLICE_KEYS * SLICE_KEYS;
   const uint s0 = t0 + sg * per_sg;
   const uint s1 = min(t1, s0 + per_sg);
 
@@ -110,6 +137,50 @@ inline uint request_partitions(uint seq_len, uint batch_size, uint grid_partitio
   }
 
   const uint lane_off = lane * LPD;
+#if KV_INT8
+  const device int* page_row = page_table + (size_t)b * max_pages;
+  for (uint t = s0; t < s1; t += 32) {
+    // The lanes past the slice's last key repeat it, masked.
+    const uint own = min(t + lane, s1 - 1);
+    const size_t own_row = ((size_t)page_row[own / BS] * BS + own % BS) * HKV + kv_head;
+    const float2 own_scale = *(const device packed_float2*)(kv_scale + own_row * 2);
+    const device CodeVec* k_vec = (const device CodeVec*)(k_cache + own_row * D);
+    float w[GH];
+    for (int g = 0; g < GH; ++g) w[g] = 0.0f;
+    for (int i = 0; i < D / VW; ++i) {
+      const FloatVec k = code_values(k_vec[i]);
+      for (int g = 0; g < GH; ++g) {
+        w[g] += dot(k, FloatVec(((const threadgroup InVec*)(q_tg + g * D))[i]));
+      }
+    }
+    for (int g = 0; g < GH; ++g) {
+      const float score = t + lane < s1 ? w[g] * (scale_log2e * own_scale.x) : -INFINITY;
+      const float m_new = max(m_g[g], simd_max(score));
+      const float corr = fast::exp2(m_g[g] - m_new);
+      const float p = fast::exp2(score - m_new);
+      const float l_new = l_g[g] * corr + simd_sum(p);
+      const float inv_l = fast::divide(1.0f, l_new);
+      const AccT keep = (AccT)(l_g[g] * corr * inv_l);
+      for (int d = 0; d < NV; ++d) acc[g][d] *= keep;
+      w[g] = p * inv_l;
+      l_g[g] = l_new;
+      m_g[g] = m_new;
+    }
+    const uint count = min(32u, s1 - t);
+    for (uint j = 0; j < count; ++j) {
+      const uint key = t + j;
+      const size_t row = ((size_t)page_row[key / BS] * BS + key % BS) * HKV + kv_head;
+      const device CodeVec* v_vec = (const device CodeVec*)(v_cache + row * D + lane_off);
+      const float v_scale = simd_broadcast(own_scale.y, (ushort)j);
+      AccVec v[NV];
+      for (int d = 0; d < NV; ++d) v[d] = AccVec(code_values(v_vec[d]) * v_scale);
+      for (int g = 0; g < GH; ++g) {
+        const AccT take = (AccT)simd_broadcast(w[g], (ushort)j);
+        for (int d = 0; d < NV; ++d) acc[g][d] += take * v[d];
+      }
+    }
+  }
+#else
   for (uint t = s0; t < s1; ++t) {
     const uint page = page_table[(size_t)b * max_pages + t / BS];
     const size_t base = (((size_t)page * BS + t % BS) * HKV + kv_head) * D + lane_off;
@@ -140,6 +211,7 @@ inline uint request_partitions(uint seq_len, uint batch_size, uint grid_partitio
       m_g[g] = m_new;
     }
   }
+#endif
 
   if (NSG == 1) {
     // One simdgroup has nothing to merge: its accumulator is the partition's.

@@ -80,6 +80,7 @@ class FullAttnMetalBackend(FullAttnBackend):
                 self.table_page_size,
                 self.scale,
                 sinks,
+                self.kvcache.kv_scale_cache(layer_id),
             )
         else:
             assert isinstance(metadata, MetalAttnMetadata) and metadata.prefill_tiles is not None
@@ -94,6 +95,7 @@ class FullAttnMetalBackend(FullAttnBackend):
                 self.sliding_window,
                 block_ends=metadata.block_ends,
                 sinks=sinks,
+                kv_scale=self.kvcache.kv_scale_cache(layer_id),
             )
 
 

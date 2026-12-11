@@ -2,13 +2,21 @@
 
 A row whose element count is a multiple of four moves in 4-vectors, any other one by
 element; each pool dtype (bf16 K/V and conv, fp32 GDN state, int32 tokens) takes both.
+kv_write_int8 stores the reference quantizer's codes and scales bit for bit, a zero vector
+as zero codes at scale zero.
 """
 
 import mlx.core as mx
 import pytest
 
-from ftmetal.kernel.kvcache.pool_rows import copy_rows, kv_write, scatter_rows, zero_rows
-from ftmetal.kernel.ref import copy_rows_ref, scatter_rows_ref, zero_rows_ref
+from ftmetal.kernel.kvcache.pool_rows import (
+    copy_rows,
+    kv_write,
+    kv_write_int8,
+    scatter_rows,
+    zero_rows,
+)
+from ftmetal.kernel.ref import copy_rows_ref, kv_quantize_ref, scatter_rows_ref, zero_rows_ref
 
 DTYPES = [mx.bfloat16, mx.float32, mx.int32]
 
@@ -66,6 +74,34 @@ def test_kv_write_matches_reference() -> None:
     k_cache, v_cache = kv_write(k_cache, v_cache, k, v, out_loc)
     assert mx.array_equal(k_cache, expected_k)
     assert mx.array_equal(v_cache, expected_v)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "num_kv_heads", "head_dim"),
+    [(mx.bfloat16, 2, 256), (mx.float16, 8, 64), (mx.float32, 4, 128), (mx.bfloat16, 1, 32)],
+    ids=["bf16-D256", "fp16-D64", "fp32-D128", "bf16-D32"],
+)
+def test_kv_write_int8_matches_reference(dtype: mx.Dtype, num_kv_heads: int, head_dim: int) -> None:
+    shape = (16, num_kv_heads, head_dim)
+    k_cache = mx.random.randint(-127, 128, shape).astype(mx.int8)
+    v_cache = mx.random.randint(-127, 128, shape).astype(mx.int8)
+    kv_scale = mx.random.uniform(shape=(16, num_kv_heads, 2))
+    k = (3 * mx.random.normal((3, num_kv_heads, head_dim))).astype(dtype)
+    v = mx.random.normal((3, num_kv_heads, head_dim)).astype(dtype)
+    k[1, 0] = 0
+    out_loc = ids(15, 0, 9)
+    k_codes, k_scale = kv_quantize_ref(k)
+    v_codes, v_scale = kv_quantize_ref(v)
+    expected_k = scatter_rows_ref(k_cache, k_codes, out_loc)
+    expected_v = scatter_rows_ref(v_cache, v_codes, out_loc)
+    expected_scale = scatter_rows_ref(
+        kv_scale, mx.concatenate([k_scale, v_scale], axis=-1), out_loc
+    )
+    k_cache, v_cache, kv_scale = kv_write_int8(k_cache, v_cache, kv_scale, k, v, out_loc)
+    assert mx.array_equal(k_cache, expected_k)
+    assert mx.array_equal(v_cache, expected_v)
+    assert mx.array_equal(kv_scale, expected_scale)
+    assert not mx.any(k_cache[0, 0]).item() and kv_scale[0, 0, 0].item() == 0
 
 
 def test_non_contiguous_rows_are_written_correctly() -> None:

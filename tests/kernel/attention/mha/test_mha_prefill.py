@@ -12,8 +12,10 @@ sliding window, the keys before the batch's oldest window hold huge keys and val
 so a key the window should hide shows up in the output. Image spans (block ends) let their
 queries see the span's later keys: spans across tiles, from a cached prefix, cut at the
 chunk end, longer than the window, and with split-KV. Learned sinks join each softmax's denominator:
-in the one-pass kernel and the merge, beside partitions with no keys, under a window. Every case
-runs on both GEMM paths.
+in the one-pass kernel and the merge, beside partitions with no keys, under a window. Int8
+pools hold the reference quantizer's codes of the same rows, the rows past a request's keys at
+a NaN scale, and the reference attends the codes times their scales. Every case runs on both
+GEMM paths.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ from ftmetal.kernel.attention.mha.mha_prefill import (
     flash_prefill,
     prefill_tiles,
 )
-from ftmetal.kernel.ref import flash_prefill_ref
+from ftmetal.kernel.ref import flash_prefill_ref, kv_quantize_ref
 
 NUM_KV_HEADS = 2
 SPARE_PAGES = 3
@@ -70,6 +72,7 @@ class Case:
     # Per request, its image spans [start, end) in key positions.
     spans: tuple[tuple[tuple[int, int], ...], ...] | None = None
     has_sinks: bool = False
+    kv_int8: bool = False
 
     def __str__(self) -> str:
         lens = "+".join(f"{c}:{e}" for c, e in zip(self.cached_lens, self.extend_lens))
@@ -83,6 +86,8 @@ class Case:
             label += "-spans" + "+".join(f"{lo}:{hi}" for spans in self.spans for lo, hi in spans)
         if self.has_sinks:
             label += "-sinks"
+        if self.kv_int8:
+            label += "-int8"
         return label
 
     def block_ends(self) -> list[int] | None:
@@ -181,6 +186,17 @@ CASES = [
     Case(*FAR_TURN, head_dim=128, num_partitions=3, window=513, has_sinks=True),
     Case((0,), (1,), head_dim=128, has_sinks=True),
     Case(*UNEQUAL, has_sinks=True),
+    # Int8 pools: each staging plan, a key block across pages, split-KV with partitions that
+    # read nothing, a window, an image span, sinks; D 32, two 16-code loads a key.
+    Case((0,), (37,), kv_int8=True),
+    Case(*UNEQUAL, head_dim=32, page_size=4, kv_int8=True),
+    Case(*UNEQUAL, page_size=4, kv_int8=True),
+    Case(*SHORT_AND_LONG, head_dim=128, group=3, dtype=mx.float32, num_partitions=7, kv_int8=True),
+    Case(*UNEQUAL, head_dim=512, kv_int8=True),
+    Case(*SHORT_AND_LONG, head_dim=512, page_size=16, dtype=mx.float32, kv_int8=True),
+    Case(*ACROSS, group=2, page_size=16, window=1024, kv_int8=True),
+    Case((5,), (60,), page_size=16, window=13, spans=(((10, 37),),), kv_int8=True),
+    Case(*UNEQUAL, head_dim=128, page_size=4, has_sinks=True, kv_int8=True),
 ]
 
 
@@ -241,13 +257,24 @@ def test_matches_sdpa(case: Case, mma: MhaPrefillMma) -> None:
     ends = None if block_ends is None else mx.array(block_ends, dtype=mx.int32)
     sinks = SINK_SCALE * mx.random.normal((num_heads,)) if case.has_sinks else None
     sinks = None if sinks is None else sinks.astype(case.dtype)
+    if case.kv_int8:
+        # Int8 codes and their (K, V) scales [slots, Hkv, 2]; an unread row keeps nonzero
+        # codes at a NaN scale.
+        is_unread = mx.isnan(k_cache[..., :1])
+        k_cache, k_scale = kv_quantize_ref(mx.where(is_unread, 1.0, k_cache))
+        v_cache, v_scale = kv_quantize_ref(mx.where(is_unread, 1.0, v_cache))
+        kv_scale = mx.where(is_unread, mx.nan, mx.concatenate([k_scale, v_scale], axis=-1))
+        keys, values = k_cache * kv_scale[..., 0:1], v_cache * kv_scale[..., 1:2]
+    else:
+        kv_scale = None
+        keys, values = k_cache, v_cache
     out = flash_prefill(
-        q, k_cache, v_cache, table, tiles, case.page_size, scale, window, mma, ends, sinks
+        q, k_cache, v_cache, table, tiles, case.page_size, scale, window, mma, ends, sinks, kv_scale
     )
     expected = flash_prefill_ref(
         q,
-        k_cache,
-        v_cache,
+        keys,
+        values,
         table,
         extend_lens,
         cached_lens,

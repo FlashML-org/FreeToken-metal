@@ -35,6 +35,9 @@
 // row's partitions by log-sum-exp.
 // With SINKS each query head's learned logit, unscaled, joins the softmax's denominator where
 // the output is written (one pass, or the merge).
+// With KV_INT8 the pools hold int8 codes and buffer 16 each vector's (K, V) scales: a block's
+// codes are staged as they are (exact, in half under 16-bit inputs) with the block's scales
+// beside them; a key's K scale multiplies its column of S and its V scale its column of P.
 #define MMA_SIMDGROUP 0
 #define MMA_MPP 1
 #define MMA {{MMA}}
@@ -58,6 +61,7 @@ using namespace metal;
 #define BLOCKS {{BLOCKS}}
 #define QSA {{QSA}}
 #define SINKS {{SINKS}}
+#define KV_INT8 {{KV_INT8}}
 #define M (8 * NSG / DS)
 #define DH (D / DS)
 // Columns staged per pass.
@@ -67,24 +71,56 @@ using namespace metal;
 #define O_LANE (DH / 4)
 #define UNROLL _Pragma("clang loop unroll(full)")
 typedef {{T}} T;
+// What a pool holds, and what K and V are staged as: int8 codes are exact in half, which
+// they reach in 16-bit operations, and the matrix products take half against T.
+#if KV_INT8
+typedef char KvT;
+template <typename U> struct StageType { typedef half type; };
+template <> struct StageType<float> { typedef float type; };
+typedef StageType<T>::type ST;
+#else
+typedef T KvT;
+typedef T ST;
+#endif
 
 // V rows are padded by 16 bytes against bank conflicts. K is staged transposed, [DP][BK],
 // so that S = Q K^T loads it untransposed; its rows stay unpadded: a K fragment's 2-way
 // bank conflict costs less than the threadgroup memory a pad takes.
-constant constexpr int PAD = 16 / sizeof(T);
+constant constexpr int PAD = 16 / sizeof(ST);
 constant constexpr int LDK = BK;
 constant constexpr int LDV = DP + PAD;
 constant constexpr int K_SIZE = DP * LDK;
 constant constexpr int V_SIZE = BK * LDV;
 constant constexpr int KV_SHARED_SIZE = K_SIZE > V_SIZE ? K_SIZE : V_SIZE;
-// Staging loads and stores move 16 bytes; KEY_LANES lanes cover 128 bytes of a key's row
-// (64 when DP / VEC is not a multiple of 8).
-constant constexpr int VEC = 16 / sizeof(T);
-constant constexpr int KEY_LANES = DP / VEC % 8 == 0 ? 8 : 4;
+// Staging loads and stores move 16 bytes: a load brings ITEM elements of a pool row, which
+// fill ITEM / VEC staged vectors. KEY_LANES lanes cover consecutive loads of a key's row.
+constant constexpr int VEC = 16 / sizeof(ST);
+constant constexpr int ITEM = 16 / sizeof(KvT);
+constant constexpr int KEY_LANES = DP / ITEM % 8 == 0 ? 8 : DP / ITEM % 4 == 0 ? 4 : 2;
 // The QSA block size as a divisor (1 when QSA is off and nothing divides by it).
 constant constexpr uint QSA_KEYS = QSA > 0 ? QSA : 1;
+// The first thread that stages a key's scales: where a block's staging loads do not divide
+// evenly among the threads, the first of those that take one fewer.
+constant constexpr uint SCALE_THREAD0 =
+    BK * DP / ITEM % (NSG * 32) <= NSG * 32 - BK ? BK * DP / ITEM % (NSG * 32) : 0;
 using Vec2 = vec<T, 2>;
-using LoadVec = vec<T, VEC>;
+using LoadVec = vec<ST, VEC>;
+struct StagedItem {
+  LoadVec part[ITEM / VEC];
+};
+
+// One 16-byte load of a pool row as staged elements; codes convert exactly.
+inline StagedItem load_item(const device KvT* row) {
+  StagedItem item;
+#if KV_INT8
+  UNROLL for (int j = 0; j < ITEM / VEC; ++j) {
+    item.part[j] = LoadVec(*(const device vec<char, VEC>*)(row + j * VEC));
+  }
+#else
+  item.part[0] = *(const device LoadVec*)row;
+#endif
+  return item;
+}
 
 #if MMA == MMA_MPP
 using namespace mpp::tensor_ops;
@@ -104,11 +140,11 @@ constexpr constant auto PV_DESC = matmul2d_descriptor(
     8, PV_N, BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
 using QKOp = matmul2d<QK_DESC, execution_simdgroup>;
 using PVOp = matmul2d<PV_DESC, execution_simdgroup>;
-using QTile = decltype(QKOp().get_left_input_cooperative_tensor<T, T, float>());
-using KSlice = tensor<threadgroup T, extents<int, BK, DH>, tensor_inline>;
+using QTile = decltype(QKOp().get_left_input_cooperative_tensor<T, ST, float>());
+using KSlice = tensor<threadgroup ST, extents<int, BK, DH>, tensor_inline>;
 using STile = decltype(QKOp().get_destination_cooperative_tensor<QTile, KSlice, float>());
-using PTile = decltype(PVOp().get_left_input_cooperative_tensor<float, T, float>());
-using VSlice = tensor<threadgroup T, extents<int, PV_N, BK>, tensor_inline>;
+using PTile = decltype(PVOp().get_left_input_cooperative_tensor<float, ST, float>());
+using VSlice = tensor<threadgroup ST, extents<int, PV_N, BK>, tensor_inline>;
 using OTile = decltype(PVOp().get_destination_cooperative_tensor<PTile, VSlice, float>());
 
 // The (column, row) of a lane's i-th Q, S or O element in the cooperative tensors' layout,
@@ -152,14 +188,14 @@ inline float fragment_row_sum(float x) {
 }
 
 // s [8, BK] = q [8, DH] k_tg [DH, BK], k_tg pointing at the simdgroup's first column.
-inline void multiply_qk(thread const T* q, threadgroup const T* k_tg, thread float* s) {
+inline void multiply_qk(thread const T* q, threadgroup const ST* k_tg, thread float* s) {
 #if MMA == MMA_MPP
   QKOp qk;
   QTile q_tile;
   STile s_tile;
   UNROLL for (int i = 0; i < O_LANE; ++i) q_tile[i] = q[i];
   UNROLL for (int i = 0; i < S_LANE; ++i) s_tile[i] = 0.0f;
-  KSlice k_slice((threadgroup T*)k_tg, extents<int, BK, DH>(), array<int, 2>{1, LDK});
+  KSlice k_slice((threadgroup ST*)k_tg, extents<int, BK, DH>(), array<int, 2>{1, LDK});
   qk.run(q_tile, k_slice, s_tile);
   UNROLL for (int i = 0; i < S_LANE; ++i) s[i] = s_tile[i];
 #else
@@ -168,7 +204,7 @@ inline void multiply_qk(thread const T* q, threadgroup const T* k_tg, thread flo
     simdgroup_matrix<T, 8, 8> q_mat;
     reinterpret_cast<thread Vec2&>(q_mat.thread_elements()) = Vec2(q[2 * d], q[2 * d + 1]);
     UNROLL for (int k = 0; k < BK / 8; ++k) {
-      simdgroup_matrix<T, 8, 8> k_mat;
+      simdgroup_matrix<ST, 8, 8> k_mat;
       simdgroup_load(k_mat, k_tg + d * 8 * LDK + k * 8, LDK);
       simdgroup_matrix<float, 8, 8> s_mat;
       reinterpret_cast<thread float2&>(s_mat.thread_elements()) = float2(s[2 * k], s[2 * k + 1]);
@@ -182,17 +218,17 @@ inline void multiply_qk(thread const T* q, threadgroup const T* k_tg, thread flo
 }
 
 // o [8, DH] += p [8, BK] v_tg [BK, DH], v_tg pointing at the simdgroup's first column.
-inline void multiply_pv(thread const float* p, threadgroup const T* v_tg, thread float* o) {
+inline void multiply_pv(thread const float* p, threadgroup const ST* v_tg, thread float* o) {
 #if MMA == MMA_MPP
   PVOp pv;
   STile s_tile;
   UNROLL for (int i = 0; i < S_LANE; ++i) s_tile[i] = p[i];
-  PTile p_tile = pv.get_left_input_cooperative_tensor<float, T, float>(s_tile);
+  PTile p_tile = pv.get_left_input_cooperative_tensor<float, ST, float>(s_tile);
   UNROLL for (int n = 0; n < DH / PV_N; ++n) {
     OTile o_tile;
     UNROLL for (int i = 0; i < PV_N / 4; ++i) o_tile[i] = o[n * PV_N / 4 + i];
     VSlice v_slice(
-        (threadgroup T*)v_tg + n * PV_N, extents<int, PV_N, BK>(), array<int, 2>{1, LDV});
+        (threadgroup ST*)v_tg + n * PV_N, extents<int, PV_N, BK>(), array<int, 2>{1, LDV});
     pv.run(p_tile, v_slice, o_tile);
     UNROLL for (int i = 0; i < PV_N / 4; ++i) o[n * PV_N / 4 + i] = o_tile[i];
   }
@@ -202,7 +238,7 @@ inline void multiply_pv(thread const float* p, threadgroup const T* v_tg, thread
     simdgroup_matrix<T, 8, 8> p_mat;
     reinterpret_cast<thread Vec2&>(p_mat.thread_elements()) = Vec2(float2(p[2 * k], p[2 * k + 1]));
     UNROLL for (int d = 0; d < DH / 8; ++d) {
-      simdgroup_matrix<T, 8, 8> v_mat;
+      simdgroup_matrix<ST, 8, 8> v_mat;
       simdgroup_load(v_mat, v_tg + k * 8 * LDV + d * 8, LDV);
       simdgroup_matrix<float, 8, 8> o_mat;
       reinterpret_cast<thread float2&>(o_mat.thread_elements()) = float2(o[2 * d], o[2 * d + 1]);
@@ -233,10 +269,10 @@ inline uint key_position(uint k, uint kv_end, uint num_keys, const device int* q
   }
 }
 
-// Stage the i-th 16-byte vector of a pass's columns of a block's V rows (32 lanes along a
+// Stage the i-th 16-byte load of a pass's columns of a block's V rows (32 lanes along a
 // key), zero past kv_end.
 inline void stage_value(
-    device const T* v_cache,
+    device const KvT* v_cache,
     const device int* page_row,
     uint kv_head,
     uint k0,
@@ -245,16 +281,18 @@ inline void stage_value(
     const device int* qsa_list,
     uint column_offset,
     uint i,
-    threadgroup T* v_tg) {
-  const uint v_row = i / (DP / VEC);
-  const uint v_column = i % (DP / VEC) * VEC;
-  LoadVec v_vec = LoadVec(0);
+    threadgroup ST* v_tg) {
+  const uint v_row = i / (DP / ITEM);
+  const uint v_column = i % (DP / ITEM) * ITEM;
+  StagedItem v_item = StagedItem();
   const uint v_position = key_position(k0 + v_row, kv_end, num_keys, qsa_list);
   if (v_position < kv_end) {
-    v_vec = *(const device LoadVec*)(
+    v_item = load_item(
         v_cache + key_row_offset(page_row, v_position, kv_head) + column_offset + v_column);
   }
-  *(threadgroup LoadVec*)(v_tg + v_row * LDV + v_column) = v_vec;
+  UNROLL for (int j = 0; j < ITEM / VEC; ++j) {
+    *(threadgroup LoadVec*)(v_tg + v_row * LDV + v_column + j * VEC) = v_item.part[j];
+  }
 }
 
 // Buffers: 0 q [num_tokens, HKV * G, D], 1 k_cache / 2 v_cache [num_pages * BS, HKV, D],
@@ -264,7 +302,7 @@ inline void stage_value(
 // [num_tokens] int32 (BLOCKS only); QSA only: 10 qsa_blocks [num_tiles, list_width] int32,
 // 11 qsa_counts [num_tiles] int32, 12 qsa_bits [num_tokens, bits_width] uint32 (bit b of a
 // query's row: it sees QSA block b), 13 list_width, 14 bits_width; SINKS only, one pass:
-// 15 sinks [HKV * G].
+// 15 sinks [HKV * G]; KV_INT8 only: 16 kv_scale [num_pages * BS, HKV, 2] fp32, the pools int8.
 #if BLOCKS
 #define BLOCK_ENDS_ARG , device const int* block_ends [[buffer(9)]]
 #define BLOCK_ENDS block_ends
@@ -293,12 +331,20 @@ inline void stage_value(
 #define TILE_SINKS nullptr
 #define MERGE_SINKS_ARG
 #endif
+#if KV_INT8
+#define KV_SCALE_ARG , device const float* kv_scale [[buffer(16)]]
+#define KV_SCALE kv_scale
+#else
+#define KV_SCALE_ARG
+#define KV_SCALE nullptr
+#endif
 
 template <bool SPLIT>
 inline void mha_prefill_tile(
     device const T* q,
-    device const T* k_cache,
-    device const T* v_cache,
+    device const KvT* k_cache,
+    device const KvT* v_cache,
+    device const float* kv_scale,
     device const int* page_table,
     device const int4* tiles,
     device const int* block_ends,
@@ -319,9 +365,10 @@ inline void mha_prefill_tile(
     uint num_partitions,
     uint sg,
     uint lane,
-    threadgroup T* k_tg,
-    threadgroup T* v_tg,
-    threadgroup float2* s_tg) {
+    threadgroup ST* k_tg,
+    threadgroup ST* v_tg,
+    threadgroup float2* s_tg,
+    threadgroup float2* scale_tg) {
   const int4 tile = tiles[tile_index];
   const uint request = tile.x;
   const uint q_row0 = tile.y;
@@ -381,23 +428,36 @@ inline void mha_prefill_tile(
   const uint thread_index = sg * 32 + lane;
   for (uint block = block_begin; block < block_end; ++block) {
     const uint k0 = block * BK;
+    // BK threads stage the block's scales, K's with the softmax scale folded in.
+    const uint scale_key = thread_index - SCALE_THREAD0;
+    if (KV_INT8 && scale_key < BK) {
+      const uint position = key_position(k0 + scale_key, kv_end, num_keys, qsa_list);
+      float2 key_scale = float2(0.0f);
+      if (position < kv_end) {
+        key_scale = *(const device packed_float2*)(
+            kv_scale + key_row_offset(page_row, position, kv_head) / D * 2);
+      }
+      scale_tg[scale_key] = float2(key_scale.x * scale_log2e, key_scale.y);
+    }
     for (uint pass = 0; pass < NPASS; ++pass) {
       // Each simdgroup load reads whole lines of few keys: KEY_LANES lanes per K key (keys
       // vary fastest across lane groups for the transposed stores), 32 lanes along a V key.
-      for (uint i = thread_index; i < BK * DP / VEC; i += NSG * 32) {
+      for (uint i = thread_index; i < BK * DP / ITEM; i += NSG * 32) {
         const uint k_row = i / KEY_LANES % BK;
-        const uint k_column = i / (KEY_LANES * BK) * (KEY_LANES * VEC) + i % KEY_LANES * VEC;
-        LoadVec k_vec = LoadVec(0);
+        const uint k_column = i / (KEY_LANES * BK) * (KEY_LANES * ITEM) + i % KEY_LANES * ITEM;
+        StagedItem k_item = StagedItem();
         const uint k_position = key_position(k0 + k_row, kv_end, num_keys, qsa_list);
         if (k_position < kv_end) {
-          k_vec = *(const device LoadVec*)(
+          k_item = load_item(
               k_cache + key_row_offset(page_row, k_position, kv_head) + pass * DP + k_column);
         }
         if (!KV_SHARED) {
           stage_value(
               v_cache, page_row, kv_head, k0, kv_end, num_keys, qsa_list, pass * DP, i, v_tg);
         }
-        UNROLL for (int j = 0; j < VEC; ++j) k_tg[(k_column + j) * LDK + k_row] = k_vec[j];
+        UNROLL for (int j = 0; j < ITEM; ++j) {
+          k_tg[(k_column + j) * LDK + k_row] = k_item.part[j / VEC][j % VEC];
+        }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (NPASS == 1 || pass == own_pass) {
@@ -430,7 +490,8 @@ inline void mha_prefill_tile(
         (W > 0 && k0 + W <= group_last_position);
     float block_max = -INFINITY;
     UNROLL for (int i = 0; i < S_LANE; ++i) {
-      float score = s[i] * scale_log2e;
+      float score =
+          s[i] * (KV_INT8 ? scale_tg[element_coord<STile>(lane, i).x].x : scale_log2e);
       const uint key =
           key_position(k0 + element_coord<STile>(lane, i).x, kv_end, num_keys, qsa_list);
       if (needs_mask &&
@@ -456,6 +517,9 @@ inline void mha_prefill_tile(
     l = l * correction + fragment_row_sum(block_sum);
     m = m_new;
     UNROLL for (int i = 0; i < O_LANE; ++i) o[i] *= correction;
+    if (KV_INT8) {
+      UNROLL for (int i = 0; i < S_LANE; ++i) s[i] *= scale_tg[element_coord<STile>(lane, i).x].y;
+    }
 
     for (uint pass = 0; pass < NPASS; ++pass) {
       if (KV_SHARED) {
@@ -463,7 +527,7 @@ inline void mha_prefill_tile(
         if (NPASS == 1) {
           threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        for (uint i = thread_index; i < BK * DP / VEC; i += NSG * 32) {
+        for (uint i = thread_index; i < BK * DP / ITEM; i += NSG * 32) {
           stage_value(
               v_cache, page_row, kv_head, k0, kv_end, num_keys, qsa_list, pass * DP, i, v_tg);
         }
@@ -500,44 +564,47 @@ inline void mha_prefill_tile(
 
 [[kernel, max_total_threads_per_threadgroup(NSG * 32)]] void mha_prefill(
     device const T* q [[buffer(0)]],
-    device const T* k_cache [[buffer(1)]],
-    device const T* v_cache [[buffer(2)]],
+    device const KvT* k_cache [[buffer(1)]],
+    device const KvT* v_cache [[buffer(2)]],
     device const int* page_table [[buffer(3)]],
     device const int4* tiles [[buffer(4)]],
     device T* out [[buffer(5)]],
     constant const int& max_pages [[buffer(7)]],
-    constant const float& scale_log2e [[buffer(8)]] BLOCK_ENDS_ARG QSA_ARGS TILE_SINKS_ARG,
+    constant const float& scale_log2e [[buffer(8)]] BLOCK_ENDS_ARG QSA_ARGS TILE_SINKS_ARG
+        KV_SCALE_ARG,
     uint3 tgpig [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup T kv_tg[KV_SHARED ? KV_SHARED_SIZE : K_SIZE + V_SIZE];
+  threadgroup ST kv_tg[KV_SHARED ? KV_SHARED_SIZE : K_SIZE + V_SIZE];
   threadgroup float2 s_tg[DS > 1 ? NSG * S_LANE / 2 * 32 : 1];
+  threadgroup float2 scale_tg[KV_INT8 ? BK : 1];
   mha_prefill_tile<false>(
-      q, k_cache, v_cache, page_table, tiles, BLOCK_ENDS, QSA_LISTS, TILE_SINKS, out, nullptr,
-      nullptr, max_pages, scale_log2e, tgpig.x, tgpig.y, 0, 1, sg, lane, kv_tg,
-      kv_tg + (KV_SHARED ? 0 : K_SIZE), s_tg);
+      q, k_cache, v_cache, KV_SCALE, page_table, tiles, BLOCK_ENDS, QSA_LISTS, TILE_SINKS, out,
+      nullptr, nullptr, max_pages, scale_log2e, tgpig.x, tgpig.y, 0, 1, sg, lane, kv_tg,
+      kv_tg + (KV_SHARED ? 0 : K_SIZE), s_tg, scale_tg);
 }
 
 [[kernel, max_total_threads_per_threadgroup(NSG * 32)]] void mha_prefill_partials(
     device const T* q [[buffer(0)]],
-    device const T* k_cache [[buffer(1)]],
-    device const T* v_cache [[buffer(2)]],
+    device const KvT* k_cache [[buffer(1)]],
+    device const KvT* v_cache [[buffer(2)]],
     device const int* page_table [[buffer(3)]],
     device const int4* tiles [[buffer(4)]],
     device float* part_acc [[buffer(5)]],
     device float* part_ml [[buffer(6)]],
     constant const int& max_pages [[buffer(7)]],
-    constant const float& scale_log2e [[buffer(8)]] BLOCK_ENDS_ARG QSA_ARGS,
+    constant const float& scale_log2e [[buffer(8)]] BLOCK_ENDS_ARG QSA_ARGS KV_SCALE_ARG,
     uint3 tgpig [[threadgroup_position_in_grid]],
     uint3 tptg [[threadgroups_per_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup T kv_tg[KV_SHARED ? KV_SHARED_SIZE : K_SIZE + V_SIZE];
+  threadgroup ST kv_tg[KV_SHARED ? KV_SHARED_SIZE : K_SIZE + V_SIZE];
   threadgroup float2 s_tg[DS > 1 ? NSG * S_LANE / 2 * 32 : 1];
+  threadgroup float2 scale_tg[KV_INT8 ? BK : 1];
   mha_prefill_tile<true>(
-      q, k_cache, v_cache, page_table, tiles, BLOCK_ENDS, QSA_LISTS, nullptr, nullptr, part_acc,
-      part_ml, max_pages, scale_log2e, tgpig.x, tgpig.y, tgpig.z, tptg.z, sg, lane, kv_tg,
-      kv_tg + (KV_SHARED ? 0 : K_SIZE), s_tg);
+      q, k_cache, v_cache, KV_SCALE, page_table, tiles, BLOCK_ENDS, QSA_LISTS, nullptr, nullptr,
+      part_acc, part_ml, max_pages, scale_log2e, tgpig.x, tgpig.y, tgpig.z, tptg.z, sg, lane,
+      kv_tg, kv_tg + (KV_SHARED ? 0 : K_SIZE), s_tg, scale_tg);
 }
 
 // Buffers: 0 part_acc, 1 part_ml (as above), 2 tiles, 3 out [num_tokens, HKV * G, D],

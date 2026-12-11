@@ -34,6 +34,7 @@ from ftmetal.engine.config import (
     DEFAULT_RESERVED_CONTEXT_TOKENS,
     CacheTypeChoice,
     EngineConfig,
+    KVCacheDtypeChoice,
     MoeStrategyChoice,
     command_graph_from_env,
 )
@@ -407,6 +408,14 @@ def parse_args(argv: list[str], prog: str) -> ServerArgs:
         "linear attention); naive reuses nothing",
     )
     parser.add_argument(
+        "--kv-cache-dtype",
+        choices=get_args(KVCacheDtypeChoice),
+        default=ServerArgs.kv_cache_dtype,
+        help="what the KV cache stores keys and values in: auto is the model's dtype (bf16); "
+        "int8 is one byte per element with a scale per key and per value vector, about "
+        "twice the context in the same memory",
+    )
+    parser.add_argument(
         "--swa-windows",
         type=positive_int,
         metavar="N",
@@ -698,6 +707,7 @@ def parse_args(argv: list[str], prog: str) -> ServerArgs:
         num_token_override=namespace.num_token_override,
         page_size=namespace.page_size,
         cache_type=namespace.cache_type,
+        kv_cache_dtype=namespace.kv_cache_dtype,
         swa_windows=namespace.swa_windows,
         linear_state_checkpoints=namespace.linear_state_checkpoints,
         attention_backend=namespace.attention_backend,

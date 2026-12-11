@@ -330,6 +330,16 @@ def kv_write(
     *,
     stream: Stream = None,
 ) -> list[mx.array]: ...
+def kv_write_int8(
+    k_cache: mx.array,
+    v_cache: mx.array,
+    kv_scale: mx.array,
+    k: mx.array,
+    v: mx.array,
+    out_loc: mx.array,
+    *,
+    stream: Stream = None,
+) -> list[mx.array]: ...
 def gdn_decode(
     conv_pool: mx.array,
     state_pool: mx.array,
@@ -360,6 +370,7 @@ def flash_decode(
     num_simdgroups: int,
     scale: float,
     sinks: mx.array | None = None,
+    kv_scale: mx.array | None = None,
     *,
     stream: Stream = None,
 ) -> mx.array: ...
@@ -381,6 +392,7 @@ def flash_prefill(
     scale: float,
     block_ends: mx.array | None = None,
     sinks: mx.array | None = None,
+    kv_scale: mx.array | None = None,
     *,
     stream: Stream = None,
 ) -> mx.array: ...
@@ -403,6 +415,7 @@ def flash_prefill_qsa(
     num_partitions: int,
     mpp: bool,
     scale: float,
+    kv_scale: mx.array | None = None,
     *,
     stream: Stream = None,
 ) -> mx.array: ...
