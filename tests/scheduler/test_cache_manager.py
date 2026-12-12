@@ -36,11 +36,13 @@ from ftmetal.kvcache.swa_pool import (
     SWA_RETAIN_GAP,
     SWAKVCache,
     swa_radix_floor_tokens,
+    swa_radix_num_tokens,
 )
 from ftmetal.kvcache.window_state_pool import (
     RESERVED_ROWS,
     SENTINEL_ROW,
     WindowStatePool,
+    radix_state_num_rows,
     state_per_req_floor,
 )
 from ftmetal.models.config import KVCacheGroupSpec
@@ -1000,6 +1002,19 @@ STATE_CASES = [
         num_pages=256,
         num_state_rows=state_per_req_floor(STATE_WINDOW, 1) + 20 + RESERVED_ROWS,
         window=64,
+    ),
+    SWACase(
+        "two requests resume a cached prefix each on the rows a server sizes",
+        page_size=1,
+        num_swa_tokens=swa_radix_num_tokens(WINDOW, 1, 2, 64, None),
+        max_extend_tokens=64,
+        output_len=4,
+        rounds=[[PROMPT], [run(100, 40)], [PROMPT + run(300, 30), run(100, 40) + run(400, 30)]],
+        cached_lens=[[0], [0], [40, 40]],
+        num_pages=512,
+        num_state_rows=radix_state_num_rows(
+            STATE_WINDOW, WINDOW, 1, 2, swa_radix_num_tokens(WINDOW, 1, 2, 64, None)
+        ),
     ),
     SWACase(
         "naive frees every state row it took",

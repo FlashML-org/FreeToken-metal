@@ -59,6 +59,8 @@ def q_prep(
     d_rel = rel_scale.shape[1]
     assert head_dim % SIMD_WIDTH == 0 and rel_scale.shape[0] == num_heads
     assert positions.shape == (num_tokens,) and positions.dtype == mx.int32
+    assert num_heads * head_dim <= rel_off and rel_off + num_heads * d_rel <= width
+    assert 0 <= sink_off and sink_off + num_heads <= width
     tau_floor, tau_alpha = log_scaling or (1.0, 0.0)
     q, rel, sinks = KERNEL(
         inputs=[qs, q_scale, rel_scale, positions, q_clip, rel_clip, tau_floor, tau_alpha],

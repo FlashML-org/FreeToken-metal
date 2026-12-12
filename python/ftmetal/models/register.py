@@ -256,6 +256,7 @@ def create_model(architecture: str, model_config: ModelConfig, dtype: mx.Dtype) 
 
 __all__ = [
     "GEMMA4_VISION",
+    "INKLING2_VISION",
     "MODEL_REGISTRY",
     "QWEN4_EXP_VISION",
     "QWEN_VISION",

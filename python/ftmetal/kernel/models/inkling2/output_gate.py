@@ -33,6 +33,7 @@ def output_gate(attended: mx.array, qs: mx.array, gate_off: int) -> mx.array:
     [T, width]: [T, Hq * D] in attended's dtype."""
     num_tokens, width = qs.shape
     size = attended.size // num_tokens
+    assert 0 <= gate_off and gate_off + size <= width
     work = num_tokens * size
     (out,) = KERNEL(
         inputs=[attended, qs],

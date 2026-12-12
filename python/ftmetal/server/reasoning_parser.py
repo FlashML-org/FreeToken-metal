@@ -1081,7 +1081,11 @@ class Inkling2ReasoningParser(BaseReasoningParser):
                     self._buffer = buf[pos + len(tok) :]
                     begin_body(tok)
                     continue
-                if tok is not None or len(buf) > INKLING_HEADER_SPAN or final:
+                if (
+                    tok is not None
+                    or len(buf) - _inkling_hold_len(buf) > INKLING_HEADER_SPAN
+                    or final
+                ):
                     # not a header after all: what followed <|message_model|> is content
                     self._mode = "seek"
                     continue

@@ -32,6 +32,7 @@ def attend_rel_bias(
 ) -> mx.array:
     """q [T, heads, D], rel_bias [T, heads, extent] and sinks [T, heads] or [heads] over the
     pool's keys, which already hold this step's: [T, heads, D] in q's dtype, computed in fp32."""
+    assert metadata.block_ends is None, "no bias is defined for the keys after a query"
     num_heads = q.shape[1]
     offsets = mx.arange(page_size, dtype=mx.int32)
     outputs: list[mx.array] = []

@@ -148,6 +148,15 @@ REASONING_CASES: list[tuple[str, bool, list[str], str, str, str]] = [
         '<|content_invoke_tool_json|>{"args":{"city":"Par',
         '<|content_invoke_tool_json|>{"args":{"city":"Par',
     ),
+    # A content marker that starts within a header's span and arrives split is still its end.
+    (
+        "inkling2",
+        False,
+        ["<|message_model|>" + "x" * 250 + "<|content_", "text|>Hello<|end_message|>"],
+        "",
+        "Hello",
+        "Hello",
+    ),
     # No content marker within a header's span: text, and a marker split after it is still one.
     (
         "inkling2",
@@ -274,13 +283,44 @@ TOOL_CALL_CASES: list[tuple[str, list[str], str, list[tuple[str, dict[str, JsonV
 ]
 
 
-def test_an_inkling2_call_cut_off_keeps_the_arguments_that_parse() -> None:
+# (the args text a generation was cut off in, what the client has received when the stream ends)
+CUT_ARGS = [
+    ('{"days":3,"city":"Par', '{"days":3,"city":"Par"}'),
+    # A backslash is held until what it escapes arrives.
+    ('{"code":"a\\n\\', '{"code":"a\\n"}'),
+    ('{"on":tr', '{"on":true}'),
+    # Nothing appended closes these: they stay as sent.
+    ('{"days":3,"city"', '{"days":3,"city"'),
+]
+
+
+@pytest.mark.parametrize(("cut", "received"), CUT_ARGS)
+def test_an_inkling2_call_cut_off_closes_the_arguments_it_streamed(cut: str, received: str) -> None:
     parser = FunctionCallParser(TOOLS, "inkling2")
-    parser.parse_stream_events(
-        '<|content_invoke_tool_json|>{"name":"get_weather","args":{"days":3,"city":"Par'
+    block = '<|content_invoke_tool_json|>{"name":"get_weather","args":' + cut
+    events = [event for char in block for event in parser.parse_stream_events(char)]
+    sent = [item.parameters for kind, items in events if kind == "calls" for item in items]
+    sent += [item.parameters for item in parser.finalize_stream()]
+    assert "".join(sent) == received
+    # the block is not parsed into a second call
+    assert parser.recover_truncated_call() == [] and parser.finish_stream() == ""
+
+
+def test_an_inkling2_call_streams_its_args_object_and_nothing_after_it() -> None:
+    parser = FunctionCallParser(TOOLS, "inkling2")
+    block = '<|content_invoke_tool_json|>{"name":"get_weather","args":{"a":{"b":"}"}},"extra":1}'
+    events = [event for char in block for event in parser.parse_stream_events(char)]
+    events += parser.parse_stream_events("<|end_message|>")
+    sent = [item.parameters for kind, items in events if kind == "calls" for item in items]
+    assert "".join(sent) == '{"a":{"b":"}"}}'
+
+
+def test_an_inkling2_call_whose_name_is_not_json_is_dropped() -> None:
+    parser = FunctionCallParser(TOOLS, "inkling2")
+    events = parser.parse_stream_events(
+        '<|content_invoke_tool_json|>{"name":"bad\\x","args":{}}<|end_message|>Done.'
     )
-    assert parser.finalize_stream() == []
-    assert parser.unstreamed_arguments(0) == '{"days": 3, "city": "Par"}'
+    assert events == [("text", "Done.")]
 
 
 def test_an_inkling2_call_of_mismatched_brackets_does_not_stop_the_stream() -> None:

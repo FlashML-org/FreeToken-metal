@@ -41,9 +41,11 @@ RESERVED_ROWS = 2
 
 
 def state_per_req_floor(window: int, page_size: int) -> int:
-    """Rows of one running request no eviction reaches (FreeToken's _state_per_req_floor):
-    the rows before its prompt's end, locked with the retain gap in whole pages, and two
-    more windows and three pages for its decode tail or its prefill chunks' tails."""
+    """Rows of its own one running request holds that no eviction reaches (FreeToken's
+    _state_per_req_floor): the rows before its prompt's end, locked with the retain gap in
+    whole pages, and two more windows and three pages for its decode tail or its prefill
+    chunks' tails. A request that resumes a cached prefix locks that resume point's rows
+    too while it prefills: rows of the tree, which radix_state_num_rows counts there."""
     locked = -(-(window + SWA_RETAIN_GAP) // page_size) * page_size
     return locked + 2 * window + 3 * page_size
 
@@ -58,7 +60,8 @@ def radix_state_num_rows(
 ) -> int:
     """The running requests' floor, the rows of as many cached resume points as the window
     pool's num_swa_tokens slots hold (each keeps a window and the retain gap of both, this
-    pool's in whole pages), and the reserved rows."""
+    pool's in whole pages), and the reserved rows. Those slots hold more than a resume point
+    per running request, so the one each resumes from fits beside its floor."""
     floor = max_running_req * state_per_req_floor(window, page_size)
     kept = -(-(window + SWA_RETAIN_GAP) // page_size) * page_size
     share = kept / (outer_window + SWA_RETAIN_GAP)

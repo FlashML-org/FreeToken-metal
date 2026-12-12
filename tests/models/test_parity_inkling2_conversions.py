@@ -31,7 +31,14 @@ from ftmetal.core import SamplingParams
 from ftmetal.engine.config import EngineConfig
 from ftmetal.layers.moe import MoELayer
 from ftmetal.models.inkling2.model import Inkling2LoopForCausalLM
-from ftmetal.models.inkling2.weight import EXPERT_PARTS, Q_PARTS, mlx_layout, quantization
+from ftmetal.models.inkling2.weight import (
+    EXPERT_PARTS,
+    Q_PARTS,
+    STORED_GATE_UP,
+    mlx_layout,
+    quantization,
+    vlm_expert_tensors,
+)
 from ftmetal.scheduler.scheduler import Scheduler
 from tiny_inkling2_conversions import CONVERTERS, EXPERT_MODULES, quantized_conversion
 from tiny_inkling2_conversions import save_conversion as save_state
@@ -322,6 +329,9 @@ UNKNOWN_TENSORS = {
         "vision_tower.head.weight": None,
         # The release's name of a tensor the conversion already holds under its own.
         "vision_tower.layers.0.ln_1.weight": None,
+        # A module's name without its leaf, and a leaf its module does not have.
+        "language_model.model.layers.0.attn_sconv": None,
+        "vision_tower.layers.0.ls_1.weight": None,
     },
     "mlx-lm": {
         "model.language_model.layers.0.self_attn.x_proj.weight": (
@@ -332,6 +342,7 @@ UNKNOWN_TENSORS = {
         "model.layers.0.attn.x_proj.weight": None,
         "model.pooler.weight": None,
         "vision_tower.backbone.layers.0.self_attn.x_proj.weight": None,
+        "vision_tower.backbone.layers.0.self_attn.q_proj.gamma": None,
         "vision_tower.head.weight": None,
     },
 }
@@ -357,10 +368,33 @@ def test_the_prediction_head_is_left_out_and_unknown_tensors_refused(
 
 def test_a_release_layers_unknown_tensor_keeps_its_name_for_the_load_to_refuse() -> None:
     weights = random_weights(seed=34)
-    unknown = ("layers.0.attn_sconv.bias", "layers.0.controllers.q.down_weight")
+    unknown = (
+        "layers.0.attn_sconv.bias",
+        "layers.0.controllers.q.down_weight",
+        "layers.0.attn_norm",
+    )
     expected, _ = mlx_layout(weights)
     state, _ = mlx_layout(weights | {f"model.llm.{name}": mx.zeros((2,)) for name in unknown})
     assert set(state) - set(expected) == {f"model.{name}" for name in unknown}
+
+
+def test_unquantized_gate_and_up_beside_a_quantized_down_are_interleaved() -> None:
+    """As the model reads a layer whose gate and up name no scheme: interleaved rows."""
+    gate, up = mx.arange(12.0).reshape(2, 3, 2), -mx.arange(12.0).reshape(2, 3, 2)
+    tensors = {
+        "gate_proj.weight": gate,
+        "up_proj.weight": up,
+        "down_proj.weight": mx.zeros((2, 2, 1), dtype=mx.uint32),
+        "down_proj.scales": mx.zeros((2, 2, 1)),
+        "down_proj.biases": mx.zeros((2, 2, 1)),
+    }
+    out, _ = vlm_expert_tensors(0, "language_model.model.layers.0.mlp.switch_mlp.", tensors)
+    module = "model.layers.0.mlp.switch_mlp."
+    assert set(out) == {f"{module}{STORED_GATE_UP}.weight"} | {
+        f"{module}down_proj.{leaf}" for leaf in ("weight", "scales", "biases")
+    }
+    interleaved = out[f"{module}{STORED_GATE_UP}.weight"]
+    assert mx.array_equal(interleaved[:, 0::2], gate) and mx.array_equal(interleaved[:, 1::2], up)
 
 
 def test_an_unnamed_float_block_modules_mode_is_read_from_its_shape() -> None:

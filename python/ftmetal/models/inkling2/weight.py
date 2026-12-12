@@ -300,7 +300,9 @@ def tower_tensors(
             raise ValueError(f"unexpected inkling2 vision tensor {key}")
         else:
             block, module, kind = f"layers.{layer.group(1)}.", layer.group(2), layer.group(3)
-            if module in TOWER_LAYER_RENAMES:
+            if (kind == "gamma") != (module in TOWER_LAYER_SCALES):
+                raise ValueError(f"unexpected inkling2 vision tensor {key}")
+            elif module in TOWER_LAYER_RENAMES:
                 out[f"{TOWER}{block}{TOWER_LAYER_RENAMES[module]}.{kind}"] = state[key]
             elif module in TOWER_LAYER_SCALES:
                 out[f"{TOWER}{block}{TOWER_LAYER_SCALES[module]}"] = state[key]
@@ -361,7 +363,7 @@ def release_layout(
         layer = RELEASE_LAYER.fullmatch(key)
         if layer is not None:
             layer_id, layer_leaf = int(layer.group(1)), layer.group(2)
-            module, _, conv_leaf = layer_leaf.rpartition(".")
+            module, _, kind = layer_leaf.rpartition(".")
             expert = RELEASE_EXPERT.fullmatch(layer_leaf)
             controller = CONTROLLER.fullmatch(layer_leaf)
             if expert is not None:
@@ -369,12 +371,12 @@ def release_layout(
             elif controller is not None:
                 name = f"{controller.group(1)}.{controller.group(2)}"
                 controllers.setdefault(layer_id, {})[name] = tensor
-            elif layer_leaf.removesuffix(".weight") in INPUT_NORMS:
-                input_norms.setdefault(layer_id, {})[layer_leaf.removesuffix(".weight")] = tensor
+            elif kind == "weight" and module in INPUT_NORMS:
+                input_norms.setdefault(layer_id, {})[module] = tensor
             elif layer_leaf == "mlp_norm.weight":
                 out[f"model.layers.{layer_id}.mlp_norm.weight"] = tensor[None]
-            elif module in RELEASE_CONVS and conv_leaf in ("weight", "static_w"):
-                taps = conv_taps(conv_leaf, tensor)
+            elif module in RELEASE_CONVS and kind in ("weight", "static_w"):
+                taps = conv_taps(kind, tensor)
                 out[f"model.layers.{layer_id}.{RELEASE_CONVS[module]}"] = taps
             elif layer_leaf == "attn.rel_logits_proj.proj":
                 out[f"model.layers.{layer_id}.attn.rel_proj"] = tensor.astype(mx.float32)
@@ -443,7 +445,8 @@ def vlm_expert_tensors(
     module = f"model.layers.{layer_id}.{VLM_EXPERTS}"
     out: dict[str, mx.array] = {}
     expert_bytes: dict[str, ExpertBytes] = {}
-    is_quantized = any(leaf.endswith(".scales") for leaf in tensors)
+    # As expert_schemes reads them: gate and up are a pair of banks only where quantized.
+    is_quantized = any(f"{part}.scales" in tensors for part in GATE_UP_PARTS)
     for leaf, tensor in tensors.items():
         if not is_quantized and leaf.partition(".")[0] in GATE_UP_PARTS:
             continue
@@ -492,9 +495,9 @@ def mlx_vlm_layout(
                 input_norms.setdefault(layer_id, {})[module] = tensor
             elif leaf == "post_attention_layernorm.weight":
                 out[f"{base}mlp_norm.weight"] = tensor[None]
-            elif leaf.removesuffix(".conv.weight") in VLM_CONVS:
+            elif leaf.endswith(".conv.weight") and module.removesuffix(".conv") in VLM_CONVS:
                 taps = tensor[:, ::-1, 0].astype(mx.float32)
-                out[base + VLM_CONVS[leaf.removesuffix(".conv.weight")]] = taps
+                out[base + VLM_CONVS[module.removesuffix(".conv")]] = taps
             elif kind == "static_weight" and module in VLM_CONVS:
                 out[base + VLM_CONVS[module]] = tensor.T.astype(mx.float32)
             elif leaf == "self_attn.rel_proj":
@@ -631,7 +634,12 @@ def oq_layer_tensors(
             start = 0
             for part in OQ_STACKS[module]:
                 num_rows = rows.get(part, tensor.shape[0] - start)
-                out[f"{base}attn.{part}.{kind}"] = tensor[start : start + num_rows]
+                piece = tensor[start : start + num_rows]
+                # The query's projections are fused into a new tensor; a view kept beside
+                # them would hold the whole stack.
+                out[f"{base}attn.{part}.{kind}"] = (
+                    piece if part in Q_PARTS else mx.contiguous(piece)
+                )
                 start += num_rows
             if start != tensor.shape[0]:
                 raise ValueError(f"{base}{leaf}: {tensor.shape[0]} rows, not {start}")

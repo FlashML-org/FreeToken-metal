@@ -25,6 +25,7 @@ import numpy as np
 import pytest
 
 from ftmetal.attention.metadata import AttnType
+from ftmetal.command_graph import check_same_graph
 from ftmetal.core import SamplingParams
 from ftmetal.engine.config import EngineConfig
 from ftmetal.kvcache.mha_pool import MHAKVCache
@@ -193,6 +194,29 @@ def test_three_requests_pad_their_decode_bucket(tmp_path: Path) -> None:
     expected = [reference_greedy(weights, prompt, 10)[1] for prompt in prompts]
     scheduler = make_scheduler(tmp_path, max_running_req=4)
     assert generate(scheduler, prompts, 10) == expected
+
+
+def test_a_padded_decode_step_captures_the_replayed_graph(tmp_path: Path) -> None:
+    """The double-capture check: a real decode step of three requests in the bucket of four
+    records the graph the engine replays, which was captured on dummy rows."""
+    save_checkpoint(random_weights(seed=13), tmp_path)
+    scheduler = make_scheduler(tmp_path, max_running_req=4)
+    params = SamplingParams(temperature=0.0, max_tokens=16, ignore_eos=True)
+    for uid, length in enumerate((9, 14, 3)):
+        prompt = np.array(random_prompt(5 + uid, length), dtype=np.int32)
+        scheduler.add_request(uid, prompt, params)
+    while scheduler.prefill_manager.runnable:
+        forward_input = scheduler.schedule_next_batch()
+        assert forward_input is not None
+        scheduler.process_last_data(scheduler.forward(forward_input))
+    forward_input = scheduler.schedule_next_batch()
+    assert forward_input is not None
+    batch = forward_input.batch
+    assert batch.is_decode and (batch.size, batch.padded_size) == (3, 4)
+    runner = scheduler.engine.graph_runner
+    for backend in runner.attn_backends.values():
+        backend.prepare_for_replay(batch)
+    check_same_graph(runner.graphs[batch.padded_size], runner.capture(batch))
 
 
 def test_a_prompt_resumes_its_cached_prefix(tmp_path: Path) -> None:

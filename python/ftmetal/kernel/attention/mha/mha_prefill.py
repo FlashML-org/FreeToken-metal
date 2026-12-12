@@ -203,6 +203,7 @@ def flash_prefill(
     num_kv_heads = k_cache.shape[1]
     assert num_heads % num_kv_heads == 0 and num_heads // num_kv_heads <= THREADGROUP_ROWS
     assert head_dim <= MAX_HEAD_DIM
+    assert block_ends is None or rel_bias is None, "no bias is defined for the keys after a query"
     mma = default_mma() if mma is None else mma
     head_split, block_k, kv_shared, num_passes = staging_plan(head_dim, q.dtype.size, mma)
     return _C.flash_prefill(
