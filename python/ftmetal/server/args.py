@@ -69,7 +69,7 @@ TOOL_CALL_PARSER_CHOICES = (
 # FreeToken's strategies that compute experts on the CPU from host banks.
 HOST_MOE_STRATEGIES = ("cpu", "hybrid")
 MOE_STRATEGY_CHOICES = (*get_args(MoeStrategyChoice), *HOST_MOE_STRATEGIES)
-# FreeToken's short float dtype names, accepted beside the full ones.
+# The short float dtype names, accepted beside the full ones.
 FLOAT_DTYPE_ALIASES = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}
 
 logger = logging.getLogger(__name__)
@@ -171,8 +171,8 @@ def victim_cache_gib(value: str) -> float | Literal["auto"]:
 
 
 def float_dtype_name(value: str) -> str:
-    """The full name of fp32, fp16 and bf16, any other name lowercased (FreeToken's
-    float_dtype_name); the flag's choices then check it."""
+    """The full name of fp32, fp16 and bf16, any other name lowercased; the flag's choices
+    then check it."""
     name = value.lower()
     return FLOAT_DTYPE_ALIASES.get(name, name)
 
@@ -443,8 +443,7 @@ def parse_args(argv: list[str], prog: str) -> ServerArgs:
         help="storage dtype of the linear-attention (GDN) recurrent state; the conv state stays "
         "in the model's dtype and the recurrence computes in fp32. bfloat16 and float16 halve "
         "the state's memory and its decode traffic, at some precision cost on long outputs, "
-        "float16 the smaller one; "
-        "fp32, bf16 and fp16 are accepted too (default: %(default)s)",
+        "less with float16; fp32, bf16 and fp16 are accepted too (default: %(default)s)",
     )
     parser.add_argument(
         "--attention-backend",

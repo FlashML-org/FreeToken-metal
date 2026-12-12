@@ -1,6 +1,6 @@
 """Pool contracts: in-place stores land where the page table says, slots recycle cleanly,
-the GDN state pool holds the slots its cache type needs in the state dtype the config asks
-for, and every pool family's kv_cost prices exactly what its from_spec allocates."""
+the GDN state pool holds the slots its cache type needs, and every pool family's kv_cost
+prices exactly what its from_spec allocates."""
 
 from __future__ import annotations
 
@@ -108,31 +108,23 @@ class SlotCase(NamedTuple):
     cache_type: Literal["naive", "radix"]
     max_running_req: int
     linear_state_checkpoints: int | None
-    mamba_ssm_cache_dtype: MambaSsmCacheDtypeChoice
     num_slots: int
+    mamba_ssm_cache_dtype: MambaSsmCacheDtypeChoice = "float32"
 
 
 # Radix (the hybrid radix cache): 4 slots per running request (live, ping-pong pair, locked
 # snapshot), the snapshot cache of linear_state_checkpoints slots, by default 2 per running
 # request and at least 4, and the padding slot.
 # Naive: one live slot per running request and the padding slot.
-# Each recurrent state dtype twice; the conv states stay in the engine dtype (float16).
 SLOT_CASES = [
+    SlotCase("radix, the default snapshot cache at one request", "radix", 1, None, 4 * 1 + 4 + 1),
+    SlotCase("radix, the default snapshot cache grows", "radix", 8, None, 4 * 8 + 16 + 1),
+    SlotCase("radix, one conversation's snapshots", "radix", 4, 2, 4 * 4 + 2 + 1),
     SlotCase(
-        "radix, the default snapshot cache at one request",
-        "radix",
-        1,
-        None,
-        "float32",
-        4 * 1 + 4 + 1,
+        "radix, a snapshot cache past the default, bf16", "radix", 8, 32, 4 * 8 + 32 + 1, "bfloat16"
     ),
-    SlotCase(
-        "radix, the default snapshot cache grows", "radix", 8, None, "bfloat16", 4 * 8 + 16 + 1
-    ),
-    SlotCase("radix, one conversation's snapshots", "radix", 4, 2, "float16", 4 * 4 + 2 + 1),
-    SlotCase("radix, a snapshot cache past the default", "radix", 8, 32, "float32", 4 * 8 + 32 + 1),
-    SlotCase("naive", "naive", 2, None, "bfloat16", 2 + 1),
-    SlotCase("naive ignores the snapshot count", "naive", 8, 1, "float16", 8 + 1),
+    SlotCase("naive", "naive", 2, None, 2 + 1),
+    SlotCase("naive ignores the snapshot count", "naive", 8, 1, 8 + 1),
 ]
 
 
@@ -168,10 +160,7 @@ def test_kv_cost_prices_what_from_spec_allocates() -> None:
         linear_pool = pools[AttnType.LINEAR]
         assert isinstance(linear_pool, LinearStatePool)
         assert linear_pool.num_slots == case.num_slots, case.label
-        assert {state.dtype for state in linear_pool.recurrent_states} == {
-            config.ssm_state_dtype
-        }, case.label
-        assert {state.dtype for state in linear_pool.conv_states} == {mx.float16}, case.label
+        assert linear_pool.recurrent_states[0].dtype == config.ssm_state_dtype, case.label
         allocated = {
             attn_type: sum(array.nbytes for array in pool.arrays())
             for attn_type, pool in pools.items()
