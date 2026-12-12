@@ -125,7 +125,7 @@ def stream_chat(
         connection.request(
             "POST",
             "/v1/chat/completions",
-            body=request.model_dump_json(exclude_none=True),
+            body=request.model_dump_json(exclude_none=True).encode("utf-8"),
             headers={"Content-Type": "application/json", **auth_headers(api_key)},
         )
         response = connection.getresponse()
