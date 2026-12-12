@@ -23,6 +23,34 @@ ftm serve --model ~/models/Qwen3.6-35B-A3B-4bit
 
 A model whose experts do not fit in memory serves them from the SSD ([MoE offload](#moe-offload)).
 
+## Tencent Hy4 Flash (experimental text only)
+
+Use the [Nace 4-bit checkpoint](https://huggingface.co/nace-ai/Hy4-flash-MLX-4bit)
+with its original two resident shards, per-layer expert files and Engram tables.
+Keep the tokenizer and chat template in the same directory. The server does not execute
+checkpoint Python files. Review the Tencent Hy license distributed with the weights.
+
+```bash
+ftm serve --model ~/models/Hy4-flash-MLX-4bit --moe-strategy offload --max-seq-len 4096
+```
+
+The serial scheduler runs one request at a time. Each request starts with empty attention
+and n-gram state. The default context is 4096 tokens including output. Longer contexts
+increase memory use. Prefill processes at most 16 tokens per chunk. Experts use the
+shared SSD cache with at least 656 slots (41 layers times 16 experts). Increase
+`--moe-cache-size` only if there is memory available. Engram rows are read on demand.
+
+This path uses eager MLX execution. It bypasses the paged engine, its memory planner,
+command graphs and prefix reuse. It does not support vision, speculative decoding,
+expert packs, resident experts or multiple concurrent sequences. Page and window pool
+settings do not size the request-local cache.
+
+To run the optional real-weight check in a development checkout:
+
+```bash
+HY4_MODEL_PATH=~/models/Hy4-flash-MLX-4bit uv run pytest tests/models/test_parity_hy4.py
+```
+
 ## Other checkpoints
 
 Other checkpoints of these families work too. The family comes from `architectures` in the
