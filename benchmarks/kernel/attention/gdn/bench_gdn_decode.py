@@ -38,16 +38,6 @@ CYCLED_STATE_BYTES = 256 << 20
 PEAK_BANDWIDTH_GB_S = 257.0  # measured DRAM streaming on the M4 Pro
 
 
-def call_bytes(batch_size: int, state_dtype: mx.Dtype) -> int:
-    """Bytes one call reads and writes: each row's state both ways, its conv ring read and one
-    cell written, its inputs and output; the conv weight and the per-head parameters once."""
-    state = 2 * NUM_V_HEADS * HEAD_DIM * HEAD_DIM * state_dtype.size
-    row = (
-        state + (CONV_KERNEL + 2) * CONV_DIM * 2 + 2 * NUM_V_HEADS * 2 + NUM_V_HEADS * HEAD_DIM * 2
-    )
-    return batch_size * row + CONV_DIM * CONV_KERNEL * 2 + 2 * NUM_V_HEADS * 2
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--batch-sizes", default="1,4,8")
@@ -97,7 +87,17 @@ def main() -> int:
             seconds = best_seconds_per_call(decode, mx.array(ring), CALLS_PER_RUN, args.repeats)
             microseconds = seconds * 1e6
             baseline_us = baseline_us or microseconds
-            gb_per_s = call_bytes(batch_size, state_dtype) / seconds / 1e9
+            # Bytes a call reads and writes: each row's state both ways, its conv ring read
+            # and one cell written, its inputs and output; the conv weight and the per-head
+            # parameters once.
+            row_bytes = (
+                2 * NUM_V_HEADS * HEAD_DIM * HEAD_DIM * state_dtype.size
+                + (CONV_KERNEL + 2) * CONV_DIM * 2
+                + 2 * NUM_V_HEADS * 2
+                + NUM_V_HEADS * HEAD_DIM * 2
+            )
+            call_bytes = batch_size * row_bytes + CONV_DIM * CONV_KERNEL * 2 + 2 * NUM_V_HEADS * 2
+            gb_per_s = call_bytes / seconds / 1e9
             print(
                 f"B {batch_size} state {name}: {microseconds:.1f} us "
                 f"({microseconds / baseline_us - 1:+.1%} vs {args.state_dtypes.split(',')[0]}), "
