@@ -5,6 +5,8 @@ scheduler, overlap) run the same random weights: prefill logits must match and
 greedy decode must agree token for token, also for a chat turn resumed from the
 snapshot the previous turn left below its generation suffix. A bf16 checkpoint that stores
 GDN tensors in float32, as Qwen3.5 does, must serve exactly as one that stores them in bf16.
+With the GDN state stored in bf16 or fp16, a turn resumed from the state an earlier turn left
+must see mlx-lm's logits within the rounding's tolerance.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from mlx_lm.models import qwen3_5 as reference
 from pydantic import JsonValue
 
 from ftmetal.core import SamplingParams
-from ftmetal.engine.config import CacheTypeChoice, EngineConfig
+from ftmetal.engine.config import CacheTypeChoice, EngineConfig, MambaSsmCacheDtypeChoice
 from ftmetal.message.backend import UserMsg
 from ftmetal.message.tokenizer import TokenizeMsg
 from ftmetal.models.qwen3_5_moe.model import Qwen3_5MoeForCausalLM
@@ -46,6 +48,7 @@ def make_scheduler(
     max_seq_len: int | None = None,
     cache_type: CacheTypeChoice = "radix",
     dtype: mx.Dtype = mx.float32,
+    mamba_ssm_cache_dtype: MambaSsmCacheDtypeChoice = "float32",
 ) -> Scheduler:
     config = EngineConfig(
         model_path=str(path),
@@ -57,6 +60,7 @@ def make_scheduler(
         num_page_override=num_pages,
         max_extend_tokens_override=max_extend_tokens,
         cache_type=cache_type,
+        mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
     )
     return Scheduler(config, eos_token_ids={127})
 
@@ -201,6 +205,46 @@ def test_naive_cache_matches_mlx_lm(tmp_path: Path) -> None:
     logits = last_chunk_logits(scheduler, third)
     expected_logits, _ = reference_greedy(model, third, 1)
     assert mx.allclose(logits[0], expected_logits[-1], atol=1e-4, rtol=1e-4)
+
+
+# Largest logit difference from mlx-lm's fp32 state, per stored state dtype. The experts' top-k
+# makes the logits jump where a state's rounding flips a routing tie: a seed that does needs
+# changing, not a wider tolerance.
+STATE_DTYPE_TOLERANCES: dict[MambaSsmCacheDtypeChoice, float] = {"bfloat16": 5e-4, "float16": 1e-4}
+
+
+@pytest.mark.parametrize("state_dtype", list(STATE_DTYPE_TOLERANCES))
+def test_resumed_turn_over_a_stored_state_dtype_matches_mlx_lm(
+    tmp_path: Path, state_dtype: MambaSsmCacheDtypeChoice
+) -> None:
+    """The first turn prefills 150 tokens, chunked up to its snapshot at 128 and per token
+    after it, then decodes 16 replayed steps; the next turn resumes from its finished state
+    and prefills per token. Every state in between is stored in state_dtype."""
+    model = build_reference(seed=11)
+    save_checkpoint(model, tmp_path, quantization=None)
+    rng = np.random.default_rng(11)
+    first = [int(t) for t in rng.integers(1, 120, size=150)]
+    scheduler = make_scheduler(
+        tmp_path,
+        page_size=1,
+        max_extend_tokens=256,
+        attention_backend="metal",
+        num_pages=256,
+        mamba_ssm_cache_dtype=state_dtype,
+    )
+    steps = 16
+    params = SamplingParams(temperature=0.0, max_tokens=steps, ignore_eos=True)
+    reply = scheduler.generate(np.array(first, dtype=np.int32), params)
+    second = first + reply + [int(t) for t in rng.integers(1, 120, size=30)]
+    scheduler.add_request(1, np.array(second, dtype=np.int32), SamplingParams(max_tokens=1))
+    forward_input = scheduler.schedule_next_batch()
+    assert forward_input is not None
+    assert forward_input.batch.reqs[0].cached_len == len(first) + steps - 1
+    scheduler.restore_linear_states(forward_input.batch)
+    logits = scheduler.engine.model.forward(forward_input.batch)
+    expected_logits, _ = reference_greedy(model, second, 1)
+    tolerance = STATE_DTYPE_TOLERANCES[state_dtype]
+    assert mx.allclose(logits[0], expected_logits[-1], atol=tolerance, rtol=0)
 
 
 # (the text weights' prefix, the architecture, whether each layer's experts are stacked): a

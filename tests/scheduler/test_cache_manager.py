@@ -138,7 +138,7 @@ def make_pool(num_slots: int = 16) -> LinearStatePool:
         conv_shape=(4, 96),
         state_shape=(1, 32, 32),
     )
-    return LinearStatePool(spec, num_slots=num_slots, dtype=mx.float32)
+    return LinearStatePool(spec, num_slots=num_slots, dtype=mx.float32, state_dtype=mx.float32)
 
 
 def hybrid_manager(

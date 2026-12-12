@@ -4,7 +4,7 @@ Passes when every seed closes </think> and answers 70. Token-level agreement wit
 engines is not the bar; the bar is that the model still solves the problem.
 
     uv run python tools/aime0_check.py /path/to/Qwen3.6-35B-A3B-MLX \
-        [--seeds 1,2] [--max-tokens 32768]
+        [--seeds 1,2] [--max-tokens 32768] [--mamba-ssm-cache-dtype bfloat16]
 """
 
 from __future__ import annotations
@@ -14,11 +14,12 @@ import re
 import sys
 import time
 from pathlib import Path
+from typing import get_args
 
 import mlx.core as mx
 
 from ftmetal.core import SamplingParams
-from ftmetal.engine.config import EngineConfig
+from ftmetal.engine.config import EngineConfig, MambaSsmCacheDtypeChoice
 from ftmetal.message.tokenizer import TokenizeMsg
 from ftmetal.scheduler.scheduler import Scheduler
 from ftmetal.tokenizer import TokenizeManager, load_eos_token_ids, load_sampling_defaults
@@ -44,6 +45,9 @@ def main() -> int:
     parser.add_argument("model_path")
     parser.add_argument("--seeds", default="1,2")
     parser.add_argument("--max-tokens", type=int, default=32768)
+    parser.add_argument(
+        "--mamba-ssm-cache-dtype", choices=get_args(MambaSsmCacheDtypeChoice), default="float32"
+    )
     args = parser.parse_args()
     seeds = [int(s) for s in args.seeds.split(",")]
     path = Path(args.model_path)
@@ -69,6 +73,7 @@ def main() -> int:
         model_path=str(path),
         max_running_req=len(seeds),
         max_seq_len_override=len(prompt.input_ids) + args.max_tokens + 64,
+        mamba_ssm_cache_dtype=args.mamba_ssm_cache_dtype,
     )
     sched = Scheduler(config, load_eos_token_ids(str(path), tokenize_manager.tokenizer))
     for uid, _ in enumerate(seeds):

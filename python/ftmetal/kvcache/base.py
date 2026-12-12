@@ -30,6 +30,9 @@ class PoolConfig(Protocol):
     def dtype(self) -> mx.Dtype: ...
 
     @property
+    def ssm_state_dtype(self) -> mx.Dtype: ...
+
+    @property
     def max_running_req(self) -> int: ...
 
     @property
