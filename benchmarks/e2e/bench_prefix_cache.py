@@ -6,7 +6,10 @@ uv run python -m benchmarks.e2e.bench_prefix_cache --output prefix.jsonl
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import platform
+import subprocess
 import tempfile
 import time
 from dataclasses import asdict, dataclass
@@ -27,11 +30,14 @@ class Sample:
     scenario: str
     hits: list[int]
     input_tokens: int
+    cache_hit_rate: float
+    input_sha256: str
     prefill_tokens: int
     output_tokens: int
     ttft_ms: float
     output_tokens_per_s: float
     peak_active_pages: int
+    peak_resident_pages: int
     resident_pages: int
 
 
@@ -42,14 +48,15 @@ def measure(
     scheduler.prompt_admissions.clear()
     outputs: list[list[int]] = [[] for _ in prompts]
     first = []
-    peak = 0
+    peak = peak_resident = 0
+    cache = scheduler.cache_manager
     data = None
     start = time.perf_counter()
     for uid, prompt in enumerate(prompts):
         scheduler.add_request(uid, prompt, params)
     while scheduler.runnable or data is not None:
         snapshots = []
-        if check and data is not None and data.forward_input.batch.is_prefill:
+        if check and data is not None:
             for req in data.forward_input.batch.reqs:
                 row = scheduler.cache_manager.page_table[req.table_idx, : req.cached_len]
                 snapshots.append((req, row, row.copy()))
@@ -61,7 +68,8 @@ def measure(
             if req.table_idx >= 0 and not np.array_equal(row, before):
                 raise RuntimeError(f"{scenario}: live KV slots changed for request {req.uid}")
         elapsed = time.perf_counter() - start
-        peak = max(peak, scheduler.cache_manager.page_usage()[0])
+        peak = max(peak, cache.page_usage()[0])
+        peak_resident = max(peak_resident, cache.num_pages - len(cache.free_slots))
         for event in scheduler.take_results():
             if not outputs[event.uid]:
                 first.append(elapsed)
@@ -72,16 +80,23 @@ def measure(
     hits = [a.cached_tokens for a in admissions]
     total = sum(map(len, prompts))
     scheduler.cache_manager.check_integrity()
+    digest = hashlib.sha256()
+    for prompt in prompts:
+        digest.update(len(prompt).to_bytes(8, "little"))
+        digest.update(prompt.tobytes())
     sample = Sample(
         scenario,
         hits,
         total,
+        sum(hits) / total,
+        digest.hexdigest(),
         total - sum(hits),
         steps * len(prompts),
         median(first) * 1000,
         steps * len(prompts) / elapsed,
         peak,
-        scheduler.cache_manager.num_pages - len(scheduler.cache_manager.free_slots),
+        peak_resident,
+        cache.num_pages - len(cache.free_slots),
     )
     return sample, [np.asarray(tokens, dtype=np.int32) for tokens in outputs]
 
@@ -93,6 +108,7 @@ def workload(
     seed: int,
     shared_prefix: int,
     concurrency: int,
+    turns: int,
     check: bool = False,
 ) -> list[Sample]:
     rng = np.random.default_rng(seed)
@@ -122,6 +138,13 @@ def workload(
     run(
         "follow_shared", [np.concatenate((x, y, turn)) for x, y in zip(batch, replies, strict=True)]
     )
+    if turns:
+        cache.flush()
+        history = prompt
+        for index in range(turns):
+            reply = run(f"multi_turn_{index + 1}", [history])[0]
+            user = rng.integers(1, 120, 16, dtype=np.int32)
+            history = np.concatenate((history, reply, user))
     cache.flush()
     np.testing.assert_array_equal(
         np.sort(cache.free_slots), np.arange(cache.num_pages) * cache.page_size
@@ -142,6 +165,12 @@ def main() -> None:
     parser.add_argument(
         "--concurrency", type=int, default=4, help="Requests submitted together (1-8)"
     )
+    parser.add_argument(
+        "--turns", type=int, default=0, help="Additional conversation length in turns"
+    )
+    parser.add_argument(
+        "--chunk-size", type=int, default=1024, help="Prefill token budget per batch"
+    )
     parser.add_argument("--page-size", type=int, default=1)
     parser.add_argument("--answer", type=int, default=96)
     parser.add_argument("--repeats", type=int, default=3)
@@ -160,8 +189,12 @@ def main() -> None:
         parser.error("need concurrency in [1, 8] and seed >= 0")
     if args.repeats < 1 or args.answer < 2 or args.page_size < 1:
         parser.error("need repeats >= 1, answer >= 2 and page size >= 1")
+    if args.turns < 0 or args.chunk_size < 1:
+        parser.error("need turns >= 0 and chunk size >= 1")
     longest = max(
-        max(depths) + max(args.answer, 16) + 16 + 12, args.shared_prefix + 32 + 16 + 16 + 12
+        max(depths) + (args.turns - 1) * 28 + 12,
+        max(depths) + max(args.answer, 16) + 16 + 12,
+        args.shared_prefix + 32 + 16 + 16 + 12,
     )
     minimum = longest + args.page_size
     capacity = args.capacity if args.capacity is not None else max(1024, minimum + 512)
@@ -180,12 +213,20 @@ def main() -> None:
                 max_running_req=8,
                 page_size=args.page_size,
                 num_page_override=capacity // args.page_size,
-                max_extend_tokens_override=min(1024, capacity),
+                max_extend_tokens_override=min(args.chunk_size, capacity),
             ),
             set(),
         )
         assert scheduler.cache_manager.cache_type == "radix"
+        revision = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
         metadata = dict(
+            schema_version=2,
+            revision=revision.stdout.strip() or None,
+            macos=platform.mac_ver()[0],
+            python=platform.python_version(),
+            dtype="bfloat16",
+            model_seed=10,
+            turns=args.turns,
             device=mx.device_info()["device_name"],
             mlx=mx.__version__,
             pages=scheduler.cache_manager.num_pages,
@@ -207,11 +248,18 @@ def main() -> None:
                 args.seed,
                 args.shared_prefix,
                 args.concurrency,
+                args.turns,
                 args.check,
             )
             runs = [
                 workload(
-                    scheduler, depth, args.answer, args.seed, args.shared_prefix, args.concurrency
+                    scheduler,
+                    depth,
+                    args.answer,
+                    args.seed,
+                    args.shared_prefix,
+                    args.concurrency,
+                    args.turns,
                 )
                 for _ in range(args.repeats)
             ]
@@ -219,6 +267,7 @@ def main() -> None:
                 print(
                     f"{depth:6} {group[0].scenario:14} "
                     f"hits {median(sum(x.hits) for x in group):7g} "
+                    f"hit rate {median(x.cache_hit_rate for x in group):6.1%} "
                     f"prefill {median(x.prefill_tokens for x in group):7g} "
                     f"TTFT {median(x.ttft_ms for x in group):7.3f} ms "
                     f"output {median(x.output_tokens_per_s for x in group):8.1f} tok/s "

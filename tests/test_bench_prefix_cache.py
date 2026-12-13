@@ -25,6 +25,10 @@ def test_prefix_trace(tmp_path: Path) -> None:
             "2",
             "--repeats",
             "1",
+            "--turns",
+            "3",
+            "--chunk-size",
+            "64",
             "--output",
             str(output),
         ],
@@ -39,14 +43,23 @@ def test_prefix_trace(tmp_path: Path) -> None:
         "return_old",
         "shared",
         "follow_shared",
+        "multi_turn_1",
+        "multi_turn_2",
+        "multi_turn_3",
     ]
     assert rows[0]["hits"] == [0]
     assert rows[1]["hits"][0] >= 192
-    assert rows[-2]["input_tokens"] == 2 * (128 + 32)
-    assert len(rows[-1]["hits"]) == 2
+    assert rows[5]["input_tokens"] == 2 * (128 + 32)
+    assert len(rows[6]["hits"]) == 2
+    assert [row["input_tokens"] for row in rows[-3:]] == [192, 220, 248]
+    assert rows[-3]["hits"] == [0]
+    assert rows[-1]["hits"][0] > 0
     for row in rows:
+        assert row["chunk_size"] == 64
+        assert row["cache_hit_rate"] == sum(row["hits"]) / row["input_tokens"]
+        assert len(row["input_sha256"]) == 64
         assert row["prefill_tokens"] == row["input_tokens"] - sum(row["hits"])
-        assert 0 <= row["resident_pages"] <= row["pages"]
+        assert 0 <= row["resident_pages"] <= row["peak_resident_pages"] <= row["pages"]
         assert 0 < row["peak_active_pages"] <= row["pages"]
 
 

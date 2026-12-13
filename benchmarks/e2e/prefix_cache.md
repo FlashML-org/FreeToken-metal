@@ -18,7 +18,7 @@ can admit fewer at once under pressure. Capacity only needs to fit the longest s
 sequence plus one spare page, after rounding.
 
 Use the same script and flags for each revision. The optional live-slot check runs only
-in the discarded warm-up. It raises if a prefill drain changes existing live KV addresses.
+in the discarded warm-up. It raises if a scheduler drain changes existing live KV addresses.
 On main at 8c6ba47, the 2048-token run with this flag stops at
 `regenerate: live KV slots changed for request 0` before writing JSONL (issue #22).
 Omit the flag to collect a baseline. Slot identity alone cannot prove logit parity. Run the scheduler logit regression
@@ -26,7 +26,7 @@ separately to check numerical continuity. Do not compare wall time in CI.
 
 The four-layer random BF16 Qwen3.5 MoE fixture uses full attention, resident experts,
 seed 10 and no downloaded weights. The scheduler runs with overlap, eight request slots
-and a prefill budget of up to 1024 tokens. The default depths share one pool sized from
+and a default prefill budget of up to 1024 tokens. The default depths share one pool sized from
 the largest depth. Capacity is in tokens rounded down to whole pages. Use one depth
 per process to set a tight budget. Run on an idle GPU.
 
@@ -50,3 +50,20 @@ device allocation in bytes. For a single-token page with enough capacity, contin
 an answer usually costs 17 tokens (last output plus the appended turn), returning to
 the previous turn costs one and four follow-ups cost 68 in total. Eviction, alignment
 and overlapping generated histories can change those counts.
+
+## Longer conversations and revision comparisons
+
+```sh
+uv run python -m benchmarks.e2e.bench_prefix_cache --depths 2048 --turns 16 \
+  --chunk-size 256 --repeats 3 --output turns.jsonl
+```
+
+After the seven standard scenarios, `--turns N` starts a separate cold conversation.
+Each multi_turn_N row generates 12 tokens. The next input includes that reply and
+16 new user tokens. The prefill budget is per batch, capped by pool capacity.
+
+Schema 2 adds the token-weighted `cache_hit_rate` (0 to 1), sampled
+`peak_resident_pages`, Git HEAD, macOS, Python, dtype, model seed and
+`input_sha256` over the ordered, length-prefixed int32 prompts. Compare hashes
+before attributing differences to cache policy. Git HEAD excludes uncommitted edits.
+The optional live-slot check covers prefill and decode drains in warm-up.
