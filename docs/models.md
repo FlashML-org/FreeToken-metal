@@ -18,37 +18,11 @@ ftm serve --model ~/models/Qwen3.6-35B-A3B-4bit
 | Qwen3.8-Flash-Next | mlx-community: [INT4](https://huggingface.co/mlx-community/Qwen3.8-Flash-Next-4bit) (112 GB) | yes |
 | Gemma 4 26B-A4B | mlx-community: [INT4](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-4bit) (15 GB), [INT6](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-6bit) (22 GB), [INT8](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-8bit) (28 GB); Google: [BF16](https://huggingface.co/google/gemma-4-26B-A4B-it) (52 GB) | yes |
 | Flint | RecursiveSI: [INT4](https://huggingface.co/RecursiveSI/flint-int4) (23 GB); mlx-community: [INT6](https://huggingface.co/mlx-community/flint-oQ6e) (33 GB), [INT8](https://huggingface.co/mlx-community/flint-oQ8e) (42 GB) | no |
+| Tencent Hy4 Flash (experimental) | nace-ai: [INT4](https://huggingface.co/nace-ai/Hy4-flash-MLX-4bit) (134 GB, offload only) | no |
 | Ornith-1.5-35B-A3B | ornith-ai: [INT4](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX-4bit) (20 GB), [INT6](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX-6bit) (28 GB), [INT8](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX-8bit) (37 GB), [BF16](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX) (69 GB) | no |
 | Ornith-1.5-122B | ornith-ai: [INT4](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX-4bit) (70 GB), [INT8](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX-8bit) (131 GB), [BF16](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX) (245 GB) | yes |
 
 A model whose experts do not fit in memory serves them from the SSD ([MoE offload](#moe-offload)).
-
-## Tencent Hy4 Flash (experimental text only)
-
-Use the [Nace 4-bit checkpoint](https://huggingface.co/nace-ai/Hy4-flash-MLX-4bit)
-with its original two resident shards, per-layer expert files and Engram tables.
-Keep the tokenizer and chat template in the same directory. The server does not execute
-checkpoint Python files. Review the Tencent Hy license distributed with the weights.
-
-```bash
-ftm serve --model ~/models/Hy4-flash-MLX-4bit --moe-strategy offload --max-seq-len 4096
-```
-
-Hy4 uses the shared scheduler, paged KV pool and radix prefix cache. A page holds the
-latent projection, rotary key and, on indexed layers, the token key used to rebuild
-completed groups. Engram history follows the same token slots. The default pool holds
-4096 tokens. Prefill defaults to 16 tokens per chunk. Experts use the shared SSD cache
-with at least 656 slots (41 layers times 16 experts). Engram rows are read on demand.
-
-The decoder gathers each request's pages and computes attention eagerly in MLX.
-It requires bfloat16 KV storage. Command graphs, vision, speculative decoding,
-expert packs and resident experts are unsupported.
-
-To run the optional real-weight check in a development checkout:
-
-```bash
-HY4_MODEL_PATH=~/models/Hy4-flash-MLX-4bit uv run pytest tests/models/test_parity_hy4.py
-```
 
 ## Other checkpoints
 
