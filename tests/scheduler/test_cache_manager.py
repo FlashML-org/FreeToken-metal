@@ -327,9 +327,13 @@ def test_a_fresh_admission_without_a_first_chunk_fails_loudly(
         adder.try_add_one(pending)
 
 
-def radix_manager(num_pages: int = 16, page_size: int = 4) -> tuple[CacheManager, np.ndarray]:
+def radix_manager(
+    num_pages: int = 16, page_size: int = 4, *, preserve_radix_kv: bool = False
+) -> tuple[CacheManager, np.ndarray]:
     page_table = np.zeros((4, 64), dtype=np.int32)
-    return CacheManager(num_pages, page_size, page_table, "radix"), page_table
+    return CacheManager(
+        num_pages, page_size, page_table, "radix", preserve_radix_kv=preserve_radix_kv
+    ), page_table
 
 
 def test_cache_type_resolves_radix_to_the_hybrid_radix_on_a_gdn_model() -> None:
@@ -433,6 +437,53 @@ def test_radix_subspan_commit_repoints_only_the_deduped_slice() -> None:
     assert third.cache_handle is not None
     assert page_table[2, :16].tolist() == third.cache_handle.kv_indices.tolist()
     manager.check_integrity()
+
+
+@pytest.mark.parametrize("next_token", [None, 4, 5])
+def test_radix_repeated_prompt_keeps_recomputed_slots(next_token: int | None) -> None:
+    """Overlap can advance the request by one matching or diverging token before commit."""
+    manager, table = radix_manager(page_size=1, preserve_radix_kv=True)
+    seed = prefilled(manager, None, 0, [1, 2, 3, 4], None)
+    manager.cache_req(seed, finished=True)
+    req = prefilled(manager, None, 1, [1, 2, 3], None)
+    handle = req.cache_handle
+    assert handle is not None and handle.cached_len == 2
+    if next_token is not None:
+        req.append_host(next_token)
+        manager.allocate_paged([req])
+        req.complete_one()
+    slots = table[1, : req.cached_len].copy()
+    with manager.lazy_free_region():
+        manager.cache_req(req, finished=False)
+    np.testing.assert_array_equal(table[1, : req.cached_len], slots)
+    assert req.cache_handle is handle
+    assert set(slots).isdisjoint(manager.free_slots)
+    manager.cache_req(req, finished=True)
+    manager.check_integrity()
+
+
+@pytest.mark.parametrize("evict", [False, True])
+def test_radix_conflicting_branch_stays_private_until_finish(evict: bool) -> None:
+    manager, table = radix_manager(page_size=4, preserve_radix_kv=True)
+    shared = list(range(4))
+    first = prefilled(manager, None, 0, shared + [10] * 4, None)
+    second = prefilled(manager, None, 1, shared + [20] * 5, None)
+    slots = table[1, :9].copy()
+    with manager.lazy_free_region():
+        for req in (first, second):
+            manager.cache_req(req, finished=False)
+    np.testing.assert_array_equal(table[1, :9], slots)
+    assert second.cache_handle is None
+    assert set(slots[::4]).isdisjoint(manager.free_slots)
+    manager.cache_req(first, finished=True)
+    if evict:
+        manager.flush()
+    manager.cache_req(second, finished=True)
+    match = manager.radix_cache().match_prefix(second.input_ids)
+    np.testing.assert_array_equal(match.kv_indices, slots[:8] if evict else table[0, :4])
+    manager.check_integrity()
+    manager.flush()
+    np.testing.assert_array_equal(np.sort(manager.free_slots), np.arange(0, 64, 4))
 
 
 def test_radix_page_pressure_evicts_only_unlocked_leaves() -> None:

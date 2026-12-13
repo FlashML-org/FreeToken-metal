@@ -89,6 +89,8 @@ class Scheduler:
             has_linear_attention=config.model_config.has_linear_attention,
             has_sliding_window=swa_group is not None,
         )
+        if config.preserve_radix_kv and cache_type != "radix":
+            raise ValueError(f"--preserve-radix-kv requires plain radix, got {cache_type}")
         if cache_type == "swa_radix" and swa_group is not None:
             num_windows = swa_radix_num_windows(
                 swa_group.sliding_window,
@@ -141,6 +143,7 @@ class Scheduler:
             cache_type,
             self.engine.ctx.linear_state_pool,
             self.engine.ctx.swa_pool,
+            preserve_radix_kv=config.preserve_radix_kv,
         )
         self.decode_manager = DecodeManager(config.page_size)
         self.prefill_manager = PrefillManager(

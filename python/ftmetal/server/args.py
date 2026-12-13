@@ -407,6 +407,12 @@ def parse_args(argv: list[str], prog: str) -> ServerArgs:
         "linear attention); naive reuses nothing",
     )
     parser.add_argument(
+        "--preserve-radix-kv",
+        action="store_true",
+        help="keep recomputed KV private on a plain radix collision, at the cost of "
+        "less prefix reuse on subsequent turns",
+    )
+    parser.add_argument(
         "--swa-windows",
         type=positive_int,
         metavar="N",
@@ -698,6 +704,7 @@ def parse_args(argv: list[str], prog: str) -> ServerArgs:
         num_token_override=namespace.num_token_override,
         page_size=namespace.page_size,
         cache_type=namespace.cache_type,
+        preserve_radix_kv=namespace.preserve_radix_kv,
         swa_windows=namespace.swa_windows,
         linear_state_checkpoints=namespace.linear_state_checkpoints,
         attention_backend=namespace.attention_backend,

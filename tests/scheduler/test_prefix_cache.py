@@ -266,3 +266,54 @@ def test_too_few_snapshots_fail_at_startup_and_naive_ignores_the_count(
     assert "--linear-state-checkpoints" in caplog.text
     pool = scheduler.engine.ctx.linear_state_pool
     assert pool is not None and pool.num_slots == 2 + 1  # a live slot per running request
+
+
+def test_preserve_radix_kv_rejects_hybrid(tmp_path: Path) -> None:
+    save_checkpoint(build_reference(10), tmp_path, quantization=None)
+    with pytest.raises(ValueError, match="requires plain radix, got hybrid_radix"):
+        Scheduler(EngineConfig(model_path=str(tmp_path), preserve_radix_kv=True), set())
+
+
+def test_preserve_radix_kv_matches_private_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A warm request should see the same logits as when publication waits until finish."""
+    model = build_reference(10, TINY_FULL_ATTENTION_CONFIG)
+    model.set_dtype(mx.bfloat16)
+    save_checkpoint(model, tmp_path, quantization=None)
+    config = EngineConfig(
+        model_path=str(tmp_path),
+        preserve_radix_kv=True,
+        max_running_req=2,
+        num_page_override=256,
+        max_extend_tokens_override=32,
+    )
+    scheduler = Scheduler(config, set())
+    manager = scheduler.cache_manager
+    prompt = np.random.default_rng(10).integers(1, 120, size=27, dtype=np.int32)
+    params = SamplingParams(max_tokens=6, ignore_eos=True)
+    rows = []
+    sample = scheduler.engine.sampler.sample
+    commit = manager.cache_req_radix
+
+    def record(logits, args):
+        rows.append(np.asarray(logits[0].astype(mx.float32)).copy())
+        return sample(logits, args)
+
+    def finish_only(req, *, finished):
+        if finished:
+            commit(req, finished=True)
+
+    def warm_logits(method):
+        manager.flush()
+        scheduler.generate(prompt, params)
+        rows.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(manager, "cache_req_radix", method)
+            scheduler.generate(prompt, params)
+        assert scheduler.prompt_admissions[-1].cached_tokens == len(prompt) - 1
+        manager.check_integrity()
+        return np.stack(rows)
+
+    monkeypatch.setattr(scheduler.engine.sampler, "sample", record)
+    np.testing.assert_array_equal(warm_logits(commit), warm_logits(finish_only))
