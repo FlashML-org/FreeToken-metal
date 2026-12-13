@@ -119,6 +119,13 @@ QWEN4_EXP_TEXT = ModelSpec(
 )
 
 MODEL_REGISTRY: dict[str, ModelSpec] = {
+    "HYV4FlashForConditionalGeneration": ModelSpec(
+        "ftmetal.models.hy_v4_flash.runtime",
+        "Hy4ForCausalLM",
+        mlx_layout="mlx_layout",
+        has_offload=True,
+        serves_exports=False,
+    ),
     "Qwen3_5MoeForConditionalGeneration": ModelSpec(
         "ftmetal.models.qwen3_5_moe",
         "Qwen3_5MoeForCausalLM",

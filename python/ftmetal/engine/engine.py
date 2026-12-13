@@ -250,7 +250,9 @@ class Engine:
                 f"CommandGraph needs a capturable attention backend, not "
                 f"{config.attention_backend!r}: decode runs eagerly"
             )
-        use_graphs = config.command_graph and can_capture
+        use_graphs = (
+            config.command_graph and can_capture and config.model_config.supports_command_graph
+        )
         graph_bs_list = determine_graph_bs(config.max_running_req) if use_graphs else []
         graph_reserve = (
             graph_reserve_bytes(max(graph_bs_list), config.model_config) if graph_bs_list else 0
@@ -285,7 +287,10 @@ class Engine:
         self.model_config = model_config
         # Prefill overlap reads layer L + 1 into one prefill buffer while layer L reads the other.
         prefill_overlap = (
-            is_offload and config.moe_prefill_overlap and model_config.num_moe_layers >= 2
+            is_offload
+            and config.moe_prefill_overlap
+            and model_config.supports_prefill_overlap
+            and model_config.num_moe_layers >= 2
         )
         in_flight_steps = OFFLOAD_IN_FLIGHT_STEPS if prefill_overlap else IN_FLIGHT_STEPS
         activations = activation_reserve_bytes(
