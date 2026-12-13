@@ -999,6 +999,8 @@ def test_flint_follows_its_config_not_its_path(
 # (flags, the server-args attribute, the value it holds)
 FLAG_CASES: list[tuple[list[str], str, str | float | None]] = [
     ([], "cache_type", "radix"),
+    ([], "preserve_radix_kv", False),
+    (["--preserve-radix-kv"], "preserve_radix_kv", True),
     (["--cache-type", "naive"], "cache_type", "naive"),
     ([], "swa_windows", None),
     (["--swa-windows", "12"], "swa_windows", 12),

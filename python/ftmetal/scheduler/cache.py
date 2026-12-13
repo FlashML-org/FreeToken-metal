@@ -36,7 +36,13 @@ from ftmetal.core import CacheHandle, Req
 from ftmetal.engine.config import CacheTypeChoice
 from ftmetal.kvcache.hybrid_radix_cache import HybridCacheHandle, HybridRadixCache
 from ftmetal.kvcache.linear_state_pool import LinearStatePool
-from ftmetal.kvcache.radix_cache import EMPTY_IDS, RadixCacheHandle, RadixPrefixCache, align_down
+from ftmetal.kvcache.radix_cache import (
+    EMPTY_IDS,
+    RadixCacheHandle,
+    RadixPrefixCache,
+    align_down,
+    page_key,
+)
 from ftmetal.kvcache.swa_pool import SWA_RETAIN_GAP, SWAKVCache
 from ftmetal.kvcache.swa_radix_cache import SWACacheHandle, SWARadixCache
 
@@ -77,11 +83,14 @@ class CacheManager:
         cache_type: CacheType,
         linear_state_pool: LinearStatePool | None = None,
         swa_pool: SWAKVCache | None = None,
+        *,
+        preserve_radix_kv: bool = False,
     ) -> None:
         self.num_pages = num_pages
         self.page_size = page_size
         self.page_table = page_table
         self.cache_type = cache_type
+        self.preserve_radix_kv = preserve_radix_kv
         self.is_hybrid = cache_type == "hybrid_radix"
         self.is_swa = cache_type == "swa_radix"
         assert self.is_hybrid == (linear_state_pool is not None) or cache_type == "naive", (
@@ -339,16 +348,25 @@ class CacheManager:
     def cache_req_radix(self, req: Req, *, finished: bool) -> None:
         """Commit the KV of [0, cached_len) to the radix tree.
 
-        [0, old) is the tree's own, locked since admission; [old, prefix_len) was cached by
-        another request meanwhile, so the request's copies are freed; the rest of the aligned
-        prefix is donated; the unaligned tail stays with the request until it finishes.
+        By default duplicate pages are freed and the row switches to the tree's KV.
+        With preservation, a conflict keeps the entire private suffix out of the tree.
         """
         cache = self.radix_cache()
         old_handle = req.cache_handle
         old_cached_len = 0 if old_handle is None else old_handle.cached_len
         page_indices = self.page_table[req.table_idx, : req.cached_len]
-        prefix_len, node = cache.insert(req.input_ids[: req.cached_len], page_indices)
         insert_len = align_down(req.cached_len, self.page_size)
+        if self.preserve_radix_kv and insert_len > old_cached_len:
+            parent = cache.root if old_handle is None else old_handle.node
+            suffix = req.input_ids[old_cached_len:insert_len]
+            # Equal tokens can have different KV. Check before insert can graft a new suffix
+            # onto the other version. At finish the conflicting branch may have been evicted.
+            if page_key(suffix, self.page_size) in parent.children:
+                if finished:
+                    self.unlock(old_handle)
+                    self.free_pages(page_indices[old_cached_len:])
+                return
+        prefix_len, node = cache.insert(req.input_ids[: req.cached_len], page_indices)
         self.unlock(old_handle)
         self.free_pages(page_indices[old_cached_len:prefix_len])
         if finished:

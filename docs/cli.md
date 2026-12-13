@@ -19,8 +19,16 @@ Every command takes `--help` for its full options.
 | `--api-key` | off | Require this key on every request |
 | `--max-running-requests` | 1 | Requests served at once |
 | `--num-token` | what memory holds | KV cache capacity in tokens |
+| `--preserve-radix-kv` | off | Keep a running request's recomputed KV on plain radix cache collisions |
 | `--memory-ratio` | automatic | Fraction of GPU memory to use |
 | `--moe-strategy` | auto | `fused` keeps experts in memory, `offload` reads them from the SSD |
+
+With `--preserve-radix-kv`, a request can still reuse a cached prefix at admission.
+If the tree already has the first page it recomputes, the request keeps its own pages
+until it finishes. If the conflict remains, the cache drops the entire private suffix
+including generated tokens. This can increase peak KV usage and make the next turn
+recompute a long answer. The flag requires plain radix and does not guarantee identical
+results across cold and warm runs.
 
 ### API
 

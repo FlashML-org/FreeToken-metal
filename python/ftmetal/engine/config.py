@@ -137,6 +137,7 @@ class EngineConfig:
     # Decode steps between status log lines.
     decode_log_interval: int = 40
     cache_type: CacheTypeChoice = "radix"
+    preserve_radix_kv: bool = field(default=False, kw_only=True)
     # Linear state checkpoint cache of the hybrid radix cache, in slots on top of the running
     # requests' own, at least one conversation's two; None: kvcache.linear_state_pool's default.
     linear_state_checkpoints: int | None = None
