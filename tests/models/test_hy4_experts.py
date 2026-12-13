@@ -8,15 +8,20 @@ from pathlib import Path
 import mlx.core as mx
 import pytest
 
-from ftmetal.models.hy_v4_flash import load_expert_source
+from ftmetal.engine.config import EngineConfig
+from ftmetal.models.hy_v4_flash.runtime import PagedExperts
+from ftmetal.models.register import model_weight_rules, read_checkpoint
+from ftmetal.moe.source import ExpertSource
 
 
 @pytest.fixture
 def checkpoint(tmp_path: Path) -> Path:
     config = {
         "model_type": "hy_v4_flash",
+        "architectures": ["HYV4FlashForConditionalGeneration"],
         "text_config": dict(
             first_k_dense_replace=1,
+            max_position_embeddings=128,
             num_hidden_layers=3,
             n_routed_experts=2,
             num_experts_per_tok=1,
@@ -40,7 +45,12 @@ def checkpoint(tmp_path: Path) -> Path:
 
 
 def test_expert_offsets(checkpoint: Path) -> None:
-    source, layouts = load_expert_source(str(checkpoint))
+    config = EngineConfig(model_path=str(checkpoint))
+    model = config.model_config
+    rules = model_weight_rules(config.architecture, model)
+    weights = read_checkpoint(config.architecture, str(checkpoint))
+    source = ExpertSource(str(checkpoint), rules, weights.state, weights.expert_bytes)
+    layouts = [PagedExperts(i, model.args.text).quant_method.layout() for i in range(2)]
     assert source.segment_table(layouts)[1].shape == (2, 9, 2, 2)
     for layer, parts in enumerate(source.parts, 1):
         file, offset = parts["down_proj.weight"][0].locations[1]
@@ -52,7 +62,7 @@ def test_expert_offsets(checkpoint: Path) -> None:
 @pytest.mark.parametrize(
     ("field", "value", "match"),
     [
-        ("n_routed_experts", 3, "shape"),
+        ("n_routed_experts", 0, "routing"),
         ("num_experts_per_tok", 3, "routing"),
         ("routed_expert_hidden_size", 65, "widths"),
     ],
@@ -63,7 +73,7 @@ def test_invalid_config(checkpoint: Path, field: str, value: int, match: str) ->
     config["text_config"][field] = value
     path.write_text(json.dumps(config))
     with pytest.raises(ValueError, match=match):
-        load_expert_source(str(checkpoint))
+        EngineConfig(model_path=str(checkpoint)).model_config
 
 
 def test_quantization_override(checkpoint: Path) -> None:
@@ -72,4 +82,13 @@ def test_quantization_override(checkpoint: Path) -> None:
     config["quantization"]["model.layers.2.mlp.switch_mlp.up_proj"] = {"bits": 8, "group_size": 64}
     path.write_text(json.dumps(config))
     with pytest.raises(ValueError, match="up_proj"):
-        load_expert_source(str(checkpoint))
+        EngineConfig(model_path=str(checkpoint)).model_config
+
+
+def test_checkpoint_rejects_flat_experts(checkpoint: Path) -> None:
+    shard = checkpoint / "model-experts-L01.safetensors"
+    mx.save_safetensors(
+        str(shard), {"model.layers.1.mlp.switch_mlp.down_proj.weight": mx.zeros((2, 8))}
+    )
+    with pytest.raises(ValueError, match="stacked expert weights"):
+        read_checkpoint("HYV4FlashForConditionalGeneration", str(checkpoint))

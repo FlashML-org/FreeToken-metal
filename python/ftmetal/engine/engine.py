@@ -18,7 +18,6 @@ budget, in the host memory beyond Metal's working set.
 from __future__ import annotations
 
 import dataclasses
-import importlib
 import logging
 import time
 from pathlib import Path
@@ -245,19 +244,15 @@ class Engine:
                         f"serving text only"
                     )
 
-        family = get_model_spec(config.architecture)
-        can_capture = (
-            family.eager_loader is None
-            and attention_backend_info(config.attention_backend).can_capture
-        )
-        if config.command_graph and family.eager_loader is not None:
-            logger.info(f"{config.architecture} runs eager decode")
-        elif config.command_graph and not can_capture:
+        can_capture = attention_backend_info(config.attention_backend).can_capture
+        if config.command_graph and not can_capture:
             logger.warning(
                 f"CommandGraph needs a capturable attention backend, not "
                 f"{config.attention_backend!r}: decode runs eagerly"
             )
-        use_graphs = config.command_graph and can_capture
+        use_graphs = (
+            config.command_graph and can_capture and config.model_config.supports_command_graph
+        )
         graph_bs_list = determine_graph_bs(config.max_running_req) if use_graphs else []
         graph_reserve = (
             graph_reserve_bytes(max(graph_bs_list), config.model_config) if graph_bs_list else 0
@@ -268,31 +263,6 @@ class Engine:
         budget = memory_budget_bytes(working_set, config.memory_ratio)
         specs = config.model_config.kv_cache_group_specs()
         costs = pool_costs(specs, config)
-        if family.eager_loader is not None:
-            self.model_config = config.model_config
-            self.lookup_model = None
-            self.expert_pack = None
-            loader = getattr(importlib.import_module(family.module), family.eager_loader)
-            before = mx.get_active_memory()
-            self.model, self.moe_offload_cache = loader(config)
-            experts = self.moe_offload_cache.nbytes
-            self.weights_bytes = mx.get_active_memory() - before - experts
-            activations = activation_reserve_bytes(
-                config.max_extend_tokens, self.model_config.num_qo_heads, IN_FLIGHT_STEPS
-            )
-            self._init_pages(
-                budget,
-                activations,
-                0,
-                costs,
-                encoder_reserve,
-                experts,
-                token_limit=config.num_token_override
-                or config.max_seq_len_override
-                or family.default_context,
-            )
-            self._init_execution(budget, [], 0)
-            return
         rules = model_weight_rules(config.architecture, config.model_config)
         checkpoint = read_checkpoint(config.architecture, config.model_path)
         moe_strategy = resolve_moe_strategy(
@@ -317,7 +287,10 @@ class Engine:
         self.model_config = model_config
         # Prefill overlap reads layer L + 1 into one prefill buffer while layer L reads the other.
         prefill_overlap = (
-            is_offload and config.moe_prefill_overlap and model_config.num_moe_layers >= 2
+            is_offload
+            and config.moe_prefill_overlap
+            and model_config.supports_prefill_overlap
+            and model_config.num_moe_layers >= 2
         )
         in_flight_steps = OFFLOAD_IN_FLIGHT_STEPS if prefill_overlap else IN_FLIGHT_STEPS
         activations = activation_reserve_bytes(
@@ -477,7 +450,58 @@ class Engine:
             victim_bytes = victim_cache_bytes(config.moe_victim_cache_gib, memory_size, working_set)
         elif config.moe_victim_cache_gib != 0:
             logger.info("--moe-victim-cache-gib is ignored: the routed experts are not offloaded")
-        self._init_pages(budget, activations, graph_reserve, costs, encoder_reserve, experts_bytes)
+        report = plan_budget(
+            budget,
+            self.weights_bytes,
+            activations,
+            graph_reserve,
+            costs,
+            encoder_reserve,
+            experts_bytes,
+        )
+        for line in report.lines():
+            logger.info(line)
+        self.num_pages = solve_num_pages(
+            report,
+            config.page_size,
+            config.num_page_override,
+            num_token_override=config.num_token_override,
+            context_tokens=config.reserved_context_tokens,
+            is_context_requested=(
+                config.num_token_override is not None or config.max_seq_len_override is not None
+            ),
+        )
+        self.pools = create_pools(specs, config, self.num_pages)
+
+        num_tokens = self.num_pages * config.page_size
+        self.max_seq_len = min(config.max_seq_len, num_tokens)
+        self.aligned_max_seq_len = page_table_width(self.max_seq_len, config.page_size)
+        # + 1: the dummy request's row, every entry on the dummy page.
+        self.page_table = np.zeros(
+            (config.max_running_req + 1, self.aligned_max_seq_len), dtype=np.int32
+        )
+        self.dummy_req = Req(
+            input_ids=np.zeros(1, dtype=np.int32),
+            table_idx=config.max_running_req,
+            cached_len=0,
+            output_len=1,
+            uid=-1,
+            sampling_params=SamplingParams(),
+        )
+        self.page_table[self.dummy_req.table_idx] = num_tokens
+
+        self.attn_backends: dict[AttnType, BaseAttnBackend] = {
+            spec.attn_type: create_attention_backend(
+                config.attention_backend,
+                model_config,
+                spec,
+                self.pools[spec.attn_type],
+                self.page_table,
+                config.page_size,
+            )
+            for spec in specs
+        }
+        self.sampler = Sampler(model_config.vocab_size)
         self.moe_offload_cache: OffloadMoeCache | None = None
         if expert_source is not None and slot_layout is not None:
             started = time.perf_counter()
@@ -521,79 +545,6 @@ class Engine:
                 f"MoE offload cache filled in {time.perf_counter() - started:.1f} s; the "
                 f"coordinator answers"
             )
-        self._init_execution(budget, graph_bs_list, graph_reserve)
-
-    def _init_pages(
-        self,
-        budget: int,
-        activations: int,
-        graph_reserve: int,
-        costs: dict[AttnType, PoolCost],
-        encoder_reserve: int,
-        experts_bytes: int,
-        token_limit: int | None = None,
-    ) -> None:
-        config = self.config
-        model_config = self.model_config
-        specs = model_config.kv_cache_group_specs()
-        report = plan_budget(
-            budget,
-            self.weights_bytes,
-            activations,
-            graph_reserve,
-            costs,
-            encoder_reserve,
-            experts_bytes,
-        )
-        for line in report.lines():
-            logger.info(line)
-        self.num_pages = solve_num_pages(
-            report,
-            config.page_size,
-            config.num_page_override,
-            num_token_override=token_limit or config.num_token_override,
-            context_tokens=min(config.reserved_context_tokens, token_limit)
-            if token_limit
-            else config.reserved_context_tokens,
-            is_context_requested=(
-                config.num_token_override is not None or config.max_seq_len_override is not None
-            ),
-        )
-        self.pools = create_pools(specs, config, self.num_pages)
-
-        num_tokens = self.num_pages * config.page_size
-        self.max_seq_len = min(config.max_seq_len, num_tokens)
-        self.aligned_max_seq_len = page_table_width(self.max_seq_len, config.page_size)
-        # + 1: the dummy request's row, every entry on the dummy page.
-        self.page_table = np.zeros(
-            (config.max_running_req + 1, self.aligned_max_seq_len), dtype=np.int32
-        )
-        self.dummy_req = Req(
-            input_ids=np.zeros(1, dtype=np.int32),
-            table_idx=config.max_running_req,
-            cached_len=0,
-            output_len=1,
-            uid=-1,
-            sampling_params=SamplingParams(),
-        )
-        self.page_table[self.dummy_req.table_idx] = num_tokens
-
-        self.attn_backends: dict[AttnType, BaseAttnBackend] = {
-            spec.attn_type: create_attention_backend(
-                config.attention_backend,
-                model_config,
-                spec,
-                self.pools[spec.attn_type],
-                self.page_table,
-                config.page_size,
-            )
-            for spec in specs
-        }
-        self.sampler = Sampler(model_config.vocab_size)
-
-    def _init_execution(self, budget: int, graph_bs_list: list[int], graph_reserve: int) -> None:
-        config = self.config
-        model_config = self.model_config
         self.ctx = Context(
             page_size=config.page_size,
             pools=self.pools,

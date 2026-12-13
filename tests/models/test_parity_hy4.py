@@ -17,7 +17,7 @@ from ftmetal.core import Batch, Req, SamplingParams
 from ftmetal.engine.config import EngineConfig
 from ftmetal.kvcache.mha_pool import MHAKVCache
 from ftmetal.models.hy_v4_flash.model import Attention, KVCache, Model, ModelArgs, TextArgs
-from ftmetal.models.hy_v4_flash.runtime import Hy4ForCausalLM, load_model, parse_config
+from ftmetal.models.hy_v4_flash.runtime import Hy4ForCausalLM, parse_config
 from ftmetal.scheduler.scheduler import Scheduler
 
 
@@ -80,22 +80,44 @@ def test_ngram_history_reset() -> None:
     np.testing.assert_array_equal(model._ngram_tokens(ids, cache), expected)
 
 
-def test_real_checkpoint() -> None:
-    """Opt-in greedy fixtures from the reference text decoder at revision 5f41b03."""
+@pytest.fixture(scope="module")
+def real_scheduler():
     path = os.getenv("HY4_MODEL_PATH")
     if not path:
         pytest.skip("Set HY4_MODEL_PATH to the local 4-bit checkpoint")
-    with load_model(path) as (model, _):
-        for chunks, expected in (
-            ([[120000, 123], [456]], [220, 781, 99]),
-            ([[120000], [123, 456]], [220, 1216, 99]),
-        ):
-            cache = model.make_cache()
-            outputs = []
-            for chunk in chunks:
-                logits = model(mx.array([chunk]), cache=cache)
-                outputs.extend(mx.argmax(logits, axis=-1).tolist()[0])
-            assert outputs == expected
+    scheduler = Scheduler(
+        EngineConfig(
+            model_path=path,
+            max_extend_tokens_override=2,
+            num_token_override=128,
+            moe_cache_size=656,
+            moe_victim_cache_gib=0,
+        ),
+        set(),
+    )
+    try:
+        yield scheduler
+    finally:
+        scheduler.moe_offload_cache.shutdown()
+
+
+def test_real_checkpoint(real_scheduler: Scheduler) -> None:
+    """Greedy fixtures from the reference text decoder at revision 5f41b03."""
+    scheduler = real_scheduler
+    model = scheduler.engine.model.decoder
+    experts = scheduler.moe_offload_cache
+    for chunks, expected in (
+        ([[120000, 123], [456]], [220, 781, 99]),
+        ([[120000], [123, 456]], [220, 1216, 99]),
+    ):
+        cache = model.make_cache()
+        outputs = []
+        for chunk in chunks:
+            experts.begin_lookups("copy_miss", len(chunk))
+            experts.arm()
+            logits = model(mx.array([chunk]), cache=cache)
+            outputs.extend(mx.argmax(logits, axis=-1).tolist()[0])
+        assert outputs == expected
 
 
 def test_paged_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -117,9 +139,6 @@ def test_paged_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
         compressed_indexer_group_topk=2,
         swa_qk_rope_head_dim=4,
     )
-    model = Model(ModelArgs(args, 120, 121))
-    model.set_dtype(mx.bfloat16)
-    paged = Hy4ForCausalLM(model)
     pool = MHAKVCache(1, 1, 32, 8, 2, mx.bfloat16)
     ctx = Context(2, {AttnType.FULL: pool}, {})
     monkeypatch.setattr(context, "GLOBAL_CTX", ctx)
@@ -136,6 +155,8 @@ def test_paged_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
         },
         None,
     )
+    paged = Hy4ForCausalLM(cfg, dtype=mx.bfloat16)
+    model = paged.decoder
     backend = FullAttnMLXBackend(cfg, cfg.kv_cache_group_specs()[0], pool, table, 2)
     ids = np.array([1, 2, 3, 4, 5, 6, 7, 8], np.int32)
     cache = model.make_cache()
@@ -159,13 +180,8 @@ def test_paged_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
         np.testing.assert_array_equal(paged.tokens[table[0, :end]], ids[:end])
 
 
-def test_real_scheduler_prefix() -> None:
-    path = os.getenv("HY4_MODEL_PATH")
-    if not path:
-        pytest.skip("Set HY4_MODEL_PATH to the local 4-bit checkpoint")
-    scheduler = Scheduler(
-        EngineConfig(model_path=path, max_extend_tokens_override=2, num_token_override=128), set()
-    )
+def test_real_scheduler_prefix(real_scheduler: Scheduler) -> None:
+    scheduler = real_scheduler
     for ids, expected in (
         ([120000, 123, 456], [99, 347]),
         ([120000, 123, 457], [4266, 2893]),

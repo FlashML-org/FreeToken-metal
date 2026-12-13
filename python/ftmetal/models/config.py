@@ -208,6 +208,8 @@ MoeStrategy = Literal["fused", "offload"]
 
 @dataclass(frozen=True)
 class ModelConfig:
+    supports_command_graph: ClassVar[bool] = True
+    supports_prefill_overlap: ClassVar[bool] = True
     num_layers: int
     num_qo_heads: int
     num_kv_heads: int
