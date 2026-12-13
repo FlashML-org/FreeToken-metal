@@ -94,6 +94,9 @@ class ModelSpec:
     mm_processor: str | None = None
     # Whether the family serves its routed experts from an offload cache.
     has_offload: bool = False
+    # An eager loader owns disk-backed weights and binds its synchronous expert cache.
+    eager_loader: str | None = None
+    default_context: int | None = None
     # Whether a family with an mlx_layout also serves ModelOpt and compressed-tensors exports
     # (rewritten by rewrite_export from the MLX layout its mlx_layout gives).
     serves_exports: bool = True
@@ -119,6 +122,14 @@ QWEN4_EXP_TEXT = ModelSpec(
 )
 
 MODEL_REGISTRY: dict[str, ModelSpec] = {
+    "HYV4FlashForConditionalGeneration": ModelSpec(
+        "ftmetal.models.hy_v4_flash.runtime",
+        "Hy4ForCausalLM",
+        has_offload=True,
+        serves_exports=False,
+        eager_loader="load_paged_model",
+        default_context=4096,
+    ),
     "Qwen3_5MoeForConditionalGeneration": ModelSpec(
         "ftmetal.models.qwen3_5_moe",
         "Qwen3_5MoeForCausalLM",

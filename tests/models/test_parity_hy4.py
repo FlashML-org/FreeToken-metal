@@ -9,8 +9,16 @@ import numpy as np
 import pytest
 from mlx_lm.models.cache import KVCache as ReferenceCache
 
+from ftmetal import context
+from ftmetal.attention.base import AttnType
+from ftmetal.attention.full.mlx import FullAttnMLXBackend
+from ftmetal.context import Context
+from ftmetal.core import Batch, Req, SamplingParams
+from ftmetal.engine.config import EngineConfig
+from ftmetal.kvcache.mha_pool import MHAKVCache
 from ftmetal.models.hy_v4_flash.model import Attention, KVCache, Model, ModelArgs, TextArgs
-from ftmetal.models.hy_v4_flash.runtime import load_model
+from ftmetal.models.hy_v4_flash.runtime import Hy4ForCausalLM, load_model, parse_config
+from ftmetal.scheduler.scheduler import Scheduler
 
 
 @pytest.mark.parametrize("kind", ["sliding_attention", "indexed_attention"])
@@ -88,3 +96,80 @@ def test_real_checkpoint() -> None:
                 logits = model(mx.array([chunk]), cache=cache)
                 outputs.extend(mx.argmax(logits, axis=-1).tolist()[0])
             assert outputs == expected
+
+
+def test_paged_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gather a discontiguous prefix across the sparse selection boundary."""
+    args = TextArgs(
+        hidden_size=32,
+        vocab_size=64,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        q_lora_rank=16,
+        kv_lora_rank=32,
+        qk_nope_head_dim=8,
+        qk_rope_head_dim=4,
+        v_head_dim=8,
+        compressed_indexer_head_dim=8,
+        compressed_indexer_num_attention_heads=2,
+        compressed_indexer_compress_ratio=2,
+        compressed_indexer_group_topk=2,
+        swa_qk_rope_head_dim=4,
+    )
+    model = Model(ModelArgs(args, 120, 121))
+    model.set_dtype(mx.bfloat16)
+    paged = Hy4ForCausalLM(model)
+    pool = MHAKVCache(1, 1, 32, 8, 2, mx.bfloat16)
+    ctx = Context(2, {AttnType.FULL: pool}, {})
+    monkeypatch.setattr(context, "GLOBAL_CTX", ctx)
+    table = np.array([[8, 9, 2, 3, 12, 13, 4, 5]], np.int32)
+    cfg = parse_config(
+        {
+            "model_type": "hy_v4_flash",
+            "architectures": ["HYV4FlashForConditionalGeneration"],
+            "text_config": {
+                **vars(args),
+                "max_position_embeddings": 128,
+                "first_k_dense_replace": 1,
+            },
+        },
+        None,
+    )
+    backend = FullAttnMLXBackend(cfg, cfg.kv_cache_group_specs()[0], pool, table, 2)
+    ids = np.array([1, 2, 3, 4, 5, 6, 7, 8], np.int32)
+    cache = model.make_cache()
+    for start, end in ((0, 3), (3, 5), (5, 8)):
+        req = Req(
+            input_ids=ids[:end],
+            table_idx=0,
+            cached_len=start,
+            output_len=1,
+            uid=0,
+            sampling_params=SamplingParams(),
+        )
+        batch = Batch(reqs=[req], phase="prefill")
+        batch.padded_reqs = batch.reqs
+        batch.input_ids = mx.array(ids[start:end])
+        backend.prepare_metadata(batch)
+        actual = paged.forward(batch)
+        mx.eval(*pool.arrays(), actual)
+        expected = model(batch.input_ids[None, :], cache=cache)[:, -1, :]
+        np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+        np.testing.assert_array_equal(paged.tokens[table[0, :end]], ids[:end])
+
+
+def test_real_scheduler_prefix() -> None:
+    path = os.getenv("HY4_MODEL_PATH")
+    if not path:
+        pytest.skip("Set HY4_MODEL_PATH to the local 4-bit checkpoint")
+    scheduler = Scheduler(
+        EngineConfig(model_path=path, max_extend_tokens_override=2, num_token_override=128), set()
+    )
+    for ids, expected in (
+        ([120000, 123, 456], [99, 347]),
+        ([120000, 123, 457], [4266, 2893]),
+        ([120000, 123, 456], [99, 347]),
+    ):
+        assert scheduler.generate(np.array(ids, np.int32), SamplingParams(max_tokens=2)) == expected
+    assert [m.cached_tokens for m in scheduler.prompt_admissions] == [0, 2, 2]

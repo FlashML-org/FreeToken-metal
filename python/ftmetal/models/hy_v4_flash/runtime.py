@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import weakref
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from itertools import count
@@ -13,9 +14,15 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ftmetal.attention.base import AttnType
+from ftmetal.attention.full.common import FullAttnMetadata
+from ftmetal.context import get_global_ctx
+from ftmetal.core import Batch
+from ftmetal.models.blocks import BaseLLMModel
+from ftmetal.models.config import FullAttentionGroupConfig, ModelConfig, RotaryConfig
 from ftmetal.models.hy_v4_flash import load_expert_source
 from ftmetal.models.hy_v4_flash.model import ClampedSwiGLU, Model, ModelArgs
-from ftmetal.models.loader import read_model_config
+from ftmetal.models.loader import WeightRules, read_model_config
 from ftmetal.moe.offload_cache import OffloadMoeCache
 from ftmetal.moe.slot_pools import plan_slot_layout
 
@@ -177,3 +184,125 @@ def load_model(
                 cache, j, ClampedSwiGLU(args.text.swiglu_limit), steps
             )
         yield model, cache
+
+
+def parse_config(config, quant) -> ModelConfig:
+    a = ModelArgs.from_dict(config).text
+    width = a.kv_lora_rank
+    if max(a.swa_qk_rope_head_dim, a.qk_rope_head_dim + a.compressed_indexer_head_dim) > width:
+        raise ValueError("Hy4 rotary and index keys exceed the latent row width")
+    rotary = RotaryConfig(
+        head_dim=width,
+        rotary_dim=a.qk_rope_head_dim,
+        max_position=config["text_config"]["max_position_embeddings"],
+        base=a.rope_theta["indexed_attention"],
+    )
+    group = FullAttentionGroupConfig(
+        name="latent",
+        layer_ids=tuple(range(a.num_hidden_layers)),
+        num_kv_heads=1,
+        head_dim=width,
+        rotary_config=rotary,
+    )
+    return ModelConfig(
+        num_layers=a.num_hidden_layers,
+        num_qo_heads=a.num_attention_heads,
+        num_kv_heads=1,
+        head_dim=width,
+        hidden_size=a.hidden_size,
+        vocab_size=a.vocab_size,
+        intermediate_size=a.intermediate_size,
+        rms_norm_eps=a.rms_norm_eps,
+        rotary_config=rotary,
+        hidden_act="silu",
+        tie_word_embeddings=False,
+        num_experts=a.n_routed_experts,
+        num_experts_per_tok=a.num_experts_per_tok,
+        moe_intermediate_size=a.moe_intermediate_size,
+        norm_topk_prob=a.norm_topk_prob,
+        model_type=config["model_type"],
+        architectures=tuple(config["architectures"]),
+        attention_groups=(group,),
+        quant=quant,
+        moe_enabled=True,
+        first_k_dense_replace=config["text_config"]["first_k_dense_replace"],
+        moe_strategy="offload",
+        max_extend_tokens=16,
+    )
+
+
+def weight_rules(config: ModelConfig) -> WeightRules:
+    return WeightRules(expert_segment="switch_mlp")
+
+
+class Hy4ForCausalLM(BaseLLMModel):
+    """Gather the prefix from scheduler pages and write only newly computed rows."""
+
+    def __init__(self, decoder: Model):
+        super().__init__()
+        self.decoder = decoder
+        self.tokens = None
+
+    def forward(self, batch: Batch) -> mx.array:
+        ctx = get_global_ctx()
+        pool = ctx.kv_cache
+        meta = batch.attn_metadata[AttnType.FULL]
+        assert isinstance(meta, FullAttnMetadata)
+        if self.tokens is None:
+            self.tokens = np.empty(pool.k_cache(0).shape[0], dtype=np.int32)
+        a = self.decoder.text_args
+        logits = []
+        start = 0
+        for row, (offset, length) in enumerate(
+            zip(meta.cached_lens_host, meta.extend_lens_host, strict=True)
+        ):
+            end = start + length
+            inputs = batch.input_ids[start:end][None, :]
+            dst = batch.out_loc[start:end]
+            caches = self.decoder.make_cache()
+            if offset:
+                positions = mx.arange(offset)
+                src = (
+                    meta.page_table[row, positions // ctx.page_size] * ctx.page_size
+                    + positions % ctx.page_size
+                )
+                caches[0].hy_tokens = self.tokens[np.asarray(src)][None, :]
+                for i, cache in enumerate(caches):
+                    attn = self.decoder.layers[i].self_attn
+                    cache.offset = offset
+                    cache.keys = pool.k_cache(i)[src].reshape(1, 1, offset, a.kv_lora_rank)
+                    values = pool.v_cache(i)[src, 0, :]
+                    cache.values = values[None, None, :, : attn.rope]
+                    if not attn.sliding:
+                        cache.hy_index_tk = values[
+                            None, :, attn.rope : attn.rope + a.compressed_indexer_head_dim
+                        ]
+            self.tokens[np.asarray(dst)] = np.asarray(inputs[0])
+            output = self.decoder(inputs, cache=caches)
+            logits.append(output[:, -1, :])
+            for i, cache in enumerate(caches):
+                # K holds the latent projection. V holds the rotary and optional index keys.
+                keys = cache.keys[0, 0, offset:]
+                values = cache.values[0, 0, offset:]
+                if hasattr(cache, "hy_index_tk"):
+                    values = mx.concatenate([values, cache.hy_index_tk[0, offset:]], axis=-1)
+                values = mx.pad(values, [(0, 0), (0, a.kv_lora_rank - values.shape[-1])])
+                pool.store_kv(
+                    mx.contiguous(keys[:, None, :]), mx.contiguous(values[:, None, :]), dst, i
+                )
+            start = end
+        return mx.concatenate(logits, axis=0)
+
+
+def load_paged_model(config):
+    if config.moe_strategy == "fused" or config.dtype != mx.bfloat16:
+        raise ValueError("Hy4 requires expert offload and bfloat16 KV storage")
+    model_config = config.model_config
+    slots = config.moe_cache_size_flag(model_config.num_experts * model_config.num_moe_layers)
+    with ExitStack() as stack:
+        decoder, cache = stack.enter_context(
+            load_model(config.model_path, slots, config.moe_cache_policy)
+        )
+        model = Hy4ForCausalLM(decoder)
+        weakref.finalize(model, stack.pop_all().close)
+        return model, cache

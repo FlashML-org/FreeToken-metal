@@ -31,7 +31,7 @@ from ftmetal.mm.config import ENCODER_SECTIONS, Modality, MultimodalConfig
 from ftmetal.mm.processor import active_encoders
 from ftmetal.models.config import ModelConfig
 from ftmetal.models.loader import config_str_list, read_model_config
-from ftmetal.models.register import parse_model_config, read_checkpoint
+from ftmetal.models.register import get_model_spec, parse_model_config, read_checkpoint
 from ftmetal.moe.slot_pools import (
     MoeCachePolicy,
     MoePoolGrouping,
@@ -245,6 +245,8 @@ class EngineConfig:
 
     @cached_property
     def model_config(self) -> ModelConfig:
+        if get_model_spec(self.architecture).eager_loader is not None:
+            return parse_model_config(self.architecture, self.raw_config, None)
         quant = read_checkpoint(self.architecture, self.model_path).quant
         # The parser sees no section of a tower this process does not build (for the vision
         # tower that also means 1-D rope).

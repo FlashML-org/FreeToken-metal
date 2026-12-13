@@ -257,6 +257,7 @@ class OffloadMoeCache:
         # The forward being built (prepare): its mode and real rows, the layers that start a
         # new step, the last step (from 1) and moe_step int32 [2] = (real rows, step), the
         # lookups' input.
+        self.run_coordinator = run_coordinator
         self.mode: MoeForwardMode = "decode"
         self.num_rows = 0
         self.step_starts: list[int] = []
@@ -305,6 +306,8 @@ class OffloadMoeCache:
             # A request that starts with nothing cached (a new conversation): the use counts
             # back to recency.
             self.service.reset_scores()
+        if not self.run_coordinator:
+            return
         if batch.is_decode:
             self.begin_lookups("decode", batch.size)
         elif self.prefill_overlap and (
@@ -544,7 +547,8 @@ class OffloadMoeCache:
 
     def arm(self) -> None:
         """Keep the coordinator spinning through the forward about to be submitted."""
-        self.service.arm()
+        if self.run_coordinator:
+            self.service.arm()
 
     def check_healthy(self) -> None:
         """Raise the first failure of the cache: a read, a broken or unanswered lookup

@@ -34,16 +34,15 @@ checkpoint Python files. Review the Tencent Hy license distributed with the weig
 ftm serve --model ~/models/Hy4-flash-MLX-4bit --moe-strategy offload --max-seq-len 4096
 ```
 
-The serial scheduler runs one request at a time. Each request starts with empty attention
-and n-gram state. The default context is 4096 tokens including output. Longer contexts
-increase memory use. Prefill processes at most 16 tokens per chunk. Experts use the
-shared SSD cache with at least 656 slots (41 layers times 16 experts). Increase
-`--moe-cache-size` only if there is memory available. Engram rows are read on demand.
+Hy4 uses the shared scheduler, paged KV pool and radix prefix cache. A page holds the
+latent projection, rotary key and, on indexed layers, the token key used to rebuild
+completed groups. Engram history follows the same token slots. The default pool holds
+4096 tokens. Prefill defaults to 16 tokens per chunk. Experts use the shared SSD cache
+with at least 656 slots (41 layers times 16 experts). Engram rows are read on demand.
 
-This path uses eager MLX execution. It bypasses the paged engine, its memory planner,
-command graphs and prefix reuse. It does not support vision, speculative decoding,
-expert packs, resident experts or multiple concurrent sequences. Page and window pool
-settings do not size the request-local cache.
+The decoder gathers each request's pages and computes attention eagerly in MLX.
+It requires bfloat16 KV storage. Command graphs, vision, speculative decoding,
+expert packs and resident experts are unsupported.
 
 To run the optional real-weight check in a development checkout:
 

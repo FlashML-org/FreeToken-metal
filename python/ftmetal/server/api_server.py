@@ -41,7 +41,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
 from concurrent.futures import Future
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -81,12 +81,11 @@ from ftmetal.message.tokenizer import (
     TokenizeMsg,
 )
 from ftmetal.mm.processor import MMProcessor, get_mm_processor
-from ftmetal.scheduler.hy4 import Hy4Scheduler
 from ftmetal.scheduler.scheduler import Scheduler
 from ftmetal.server.access_log_filter import install_polling_access_log_filter
 from ftmetal.server.accounting import AdmissionClosedError, register_accounting_routes
 from ftmetal.server.anthropic_api import register_anthropic_routes
-from ftmetal.server.args import ServerArgs, model_type_marker
+from ftmetal.server.args import ServerArgs
 from ftmetal.server.control_api import MoeCacheGeometry, register_control_routes
 from ftmetal.server.openai_api import register_openai_routes
 from ftmetal.server.request_logger import init as init_request_logging
@@ -373,45 +372,40 @@ def run_scheduler(
 ) -> None:
     """The scheduler thread, the only MLX caller: admits and aborts, runs the overlap loop.
     started gets what the frontend reports about the engine once it is built."""
-    with ExitStack() as stack:
-        try:
-            if "hy_v4_flash" in model_type_marker(config.model_path).split():
-                scheduler = Hy4Scheduler(config, eos_token_ids, stack)
-            else:
-                scheduler = Scheduler(config, eos_token_ids)
-        except Exception as exc:
-            # The lifespan re-raises it and the server refuses to start.
-            started.set_exception(exc)
-            return
-        cache = scheduler.moe_offload_cache
-        if cache is None:
-            moe_cache = None
-        else:
-            moe_cache = MoeCacheGeometry(
-                num_experts=cache.num_experts,
-                num_moe_layers=cache.num_layers,
-                moe_cache_size=cache.cache_size,
-                moe_cache_policy=config.moe_cache_policy,
-            )
-        started.set_result(StartedEngine(max_seq_len=scheduler.max_seq_len, moe_cache=moe_cache))
+    try:
+        scheduler = Scheduler(config, eos_token_ids)
+    except Exception as exc:
+        # The lifespan re-raises it and the server refuses to start.
+        started.set_exception(exc)
+        return
+    cache = scheduler.moe_offload_cache
+    if cache is None:
+        moe_cache = None
+    else:
+        moe_cache = MoeCacheGeometry(
+            num_experts=cache.num_experts,
+            num_moe_layers=cache.num_layers,
+            moe_cache_size=cache.cache_size,
+            moe_cache_policy=config.moe_cache_policy,
+        )
+    started.set_result(StartedEngine(max_seq_len=scheduler.max_seq_len, moe_cache=moe_cache))
 
-        try:
-            scheduler.run_forever(recv_backend, send_tokenizer)
-        except Exception:
-            # The thread ends here: running requests fail and new ones get a 503.
-            logger.exception("the scheduler thread failed")
-            failed: list[BaseTokenizerMsg] = [
-                ErrorReplyMsg(uid=uid, error="the engine failed")
-                for uid in sorted(scheduler.live_uids)
-            ]
-            if scheduler.pending_flush is not None:
-                request_id = scheduler.pending_flush[0].request_id
-                failed.append(
-                    FlushCacheResultMsg(
-                        request_id=request_id, status="failed", error="the engine failed"
-                    )
+    try:
+        scheduler.run_forever(recv_backend, send_tokenizer)
+    except Exception:
+        # The thread ends here: running requests fail and new ones get a 503.
+        logger.exception("the scheduler thread failed")
+        failed: list[BaseTokenizerMsg] = [
+            ErrorReplyMsg(uid=uid, error="the engine failed") for uid in sorted(scheduler.live_uids)
+        ]
+        if scheduler.pending_flush is not None:
+            request_id = scheduler.pending_flush[0].request_id
+            failed.append(
+                FlushCacheResultMsg(
+                    request_id=request_id, status="failed", error="the engine failed"
                 )
-            send_tokenizer.put(BatchTokenizerMsg(data=failed))
+            )
+        send_tokenizer.put(BatchTokenizerMsg(data=failed))
 
 
 class ApiKeyMiddleware:
