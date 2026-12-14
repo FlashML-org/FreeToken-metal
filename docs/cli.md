@@ -19,6 +19,7 @@ Every command takes `--help` for its full options.
 | `--api-key` | off | Require this key on every request |
 | `--max-running-requests` | 1 | Requests served at once |
 | `--num-token` | what memory holds | KV cache capacity in tokens |
+| `--mamba-ssm-cache-dtype` | float32 | `bfloat16` or `float16` store the linear-attention (GDN) state in half the memory, at some precision cost on long outputs; prefer `float16`, the more precise of the two |
 | `--memory-ratio` | automatic | Fraction of GPU memory to use |
 | `--moe-strategy` | auto | `fused` keeps experts in memory, `offload` reads them from the SSD |
 

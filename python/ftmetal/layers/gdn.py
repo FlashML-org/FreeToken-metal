@@ -8,7 +8,10 @@ launch for conv over the ring's last taps plus the chunk, gating and q/k norm, t
 chunked gated delta rule (the per-token recurrence below CHUNKED_MIN_TOKENS), and the
 new states scattered into the pool. A prefill request with a hybrid-radix track
 boundary runs the recurrence in two parts and writes the state and conv ring at the
-boundary into its track slot.
+boundary into its track slot. The recurrence always runs in fp32: decode loads and stores the
+pool's state dtype in its kernel, prefill casts the slot's state to fp32 and the states it
+writes back to the pool's dtype (FreeToken's chunk kernel loads and stores it itself), so the
+second part of a split recurrence continues from the unrounded state.
 """
 
 from __future__ import annotations
@@ -123,7 +126,9 @@ class GatedDeltaNet(BaseOP):
         recent = mx.concatenate([taps, chunk[max(0, split - kernel) : split]])[-kernel:]
         ring = recent[mx.array([(cell - first - split) % kernel for cell in range(kernel)])]
         pool.conv_states[li] = scatter_rows(pool.conv_states[li], ring[None], track_slot)
-        pool.recurrent_states[li] = scatter_rows(pool.recurrent_states[li], split_state, track_slot)
+        pool.recurrent_states[li] = scatter_rows(
+            pool.recurrent_states[li], split_state.astype(pool.state_dtype), track_slot
+        )
         return mx.concatenate([y_head, y_tail], axis=1), end_state
 
     def forward(self, hidden_states: mx.array, batch: Batch) -> mx.array:
@@ -173,7 +178,7 @@ class GatedDeltaNet(BaseOP):
                     self.dt_bias,
                     self.num_k_heads,
                 )
-                state = pool.recurrent_states[li][slot]
+                state = pool.recurrent_states[li][slot].astype(mx.float32)
                 if metadata.track_slots_host[i] < 0:
                     y, new_state = self.recurrence(*inputs, state)
                 else:
@@ -192,7 +197,9 @@ class GatedDeltaNet(BaseOP):
                 cells = mx.array([(last - j) % kernel for j in range(written)])
                 ring[cells] = chunk[seq_len - 1 - mx.arange(written)]
                 pool.conv_states[li] = scatter_rows(pool.conv_states[li], ring[None], slot)
-                pool.recurrent_states[li] = scatter_rows(pool.recurrent_states[li], new_state, slot)
+                pool.recurrent_states[li] = scatter_rows(
+                    pool.recurrent_states[li], new_state.astype(pool.state_dtype), slot
+                )
                 outputs.append(y[0])
                 start += seq_len
             core_out = mx.concatenate(outputs) if len(outputs) > 1 else outputs[0]

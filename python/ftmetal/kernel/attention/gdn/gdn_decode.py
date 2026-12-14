@@ -25,8 +25,9 @@ def gdn_decode_step(
     """One decode token per request, in place on the pools; returns (conv_pool, state_pool, y).
 
     conv_pool [S, K, conv_dim] is a ring of the last K conv inputs indexed by position
-    mod K; state_pool [S, Hv, Dv, Dk] fp32; conv_in [B, conv_dim]; conv_weight
-    [conv_dim, K]; a, b [B, Hv]; A_log, dt_bias [Hv]; slots, positions int32 [B].
+    mod K; state_pool [S, Hv, Dv, Dk] in fp32, bf16 or fp16 (read into fp32, written back
+    rounded); conv_in [B, conv_dim]; conv_weight [conv_dim, K]; a, b [B, Hv]; A_log,
+    dt_bias [Hv]; slots, positions int32 [B].
     y is [B, Hv, Dv] in conv_in's dtype.
     """
     conv_pool, state_pool, y = _C.gdn_decode(

@@ -10,7 +10,7 @@ import mlx.core as mx
 import pytest
 
 from ftmetal.attention.metadata import AttnType
-from ftmetal.engine.config import EngineConfig
+from ftmetal.engine.config import EngineConfig, MambaSsmCacheDtypeChoice
 from ftmetal.kvcache import create_pools, pool_costs
 from ftmetal.kvcache.linear_state_pool import LinearStatePool
 from ftmetal.kvcache.mha_pool import MHAKVCache
@@ -88,9 +88,9 @@ def test_linear_state_pool_alloc_clear_copy_free() -> None:
         conv_shape=(4, 256),
         state_shape=(4, 32, 32),
     )
-    pool = LinearStatePool(spec, num_slots=4, dtype=mx.float16)
+    pool = LinearStatePool(spec, num_slots=4, dtype=mx.float16, state_dtype=mx.bfloat16)
     assert pool.num_free_slots == 3
-    assert pool.bytes_per_slot() == spec.slot_bytes(mx.float16)
+    assert pool.bytes_per_slot() == spec.slot_bytes(mx.float16, mx.bfloat16)
     a, b = pool.alloc(2)
     pool.recurrent_states[0] = pool.recurrent_states[0] + 1.0
     pool.copy_from(a, b)
@@ -109,6 +109,7 @@ class SlotCase(NamedTuple):
     max_running_req: int
     linear_state_checkpoints: int | None
     num_slots: int
+    mamba_ssm_cache_dtype: MambaSsmCacheDtypeChoice = "float32"
 
 
 # Radix (the hybrid radix cache): 4 slots per running request (live, ping-pong pair, locked
@@ -119,7 +120,9 @@ SLOT_CASES = [
     SlotCase("radix, the default snapshot cache at one request", "radix", 1, None, 4 * 1 + 4 + 1),
     SlotCase("radix, the default snapshot cache grows", "radix", 8, None, 4 * 8 + 16 + 1),
     SlotCase("radix, one conversation's snapshots", "radix", 4, 2, 4 * 4 + 2 + 1),
-    SlotCase("radix, a snapshot cache past the default", "radix", 8, 32, 4 * 8 + 32 + 1),
+    SlotCase(
+        "radix, a snapshot cache past the default, bf16", "radix", 8, 32, 4 * 8 + 32 + 1, "bfloat16"
+    ),
     SlotCase("naive", "naive", 2, None, 2 + 1),
     SlotCase("naive ignores the snapshot count", "naive", 8, 1, 8 + 1),
 ]
@@ -129,6 +132,7 @@ def slot_config(
     cache_type: Literal["naive", "radix"],
     max_running_req: int,
     linear_state_checkpoints: int | None,
+    mamba_ssm_cache_dtype: MambaSsmCacheDtypeChoice = "float32",
 ) -> EngineConfig:
     return EngineConfig(
         model_path="unused",
@@ -136,6 +140,7 @@ def slot_config(
         page_size=4,
         max_running_req=max_running_req,
         linear_state_checkpoints=linear_state_checkpoints,
+        mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
         cache_type=cache_type,
     )
 
@@ -144,12 +149,18 @@ def test_kv_cost_prices_what_from_spec_allocates() -> None:
     specs = parse_config(TINY_TEXT_CONFIG).kv_cache_group_specs()
     num_pages = 10
     for case in SLOT_CASES:
-        config = slot_config(case.cache_type, case.max_running_req, case.linear_state_checkpoints)
+        config = slot_config(
+            case.cache_type,
+            case.max_running_req,
+            case.linear_state_checkpoints,
+            case.mamba_ssm_cache_dtype,
+        )
         costs = pool_costs(specs, config)
         pools = create_pools(specs, config, num_pages)
         linear_pool = pools[AttnType.LINEAR]
         assert isinstance(linear_pool, LinearStatePool)
         assert linear_pool.num_slots == case.num_slots, case.label
+        assert linear_pool.recurrent_states[0].dtype == config.ssm_state_dtype, case.label
         allocated = {
             attn_type: sum(array.nbytes for array in pool.arrays())
             for attn_type, pool in pools.items()

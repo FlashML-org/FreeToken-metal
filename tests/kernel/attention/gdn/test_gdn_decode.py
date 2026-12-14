@@ -2,7 +2,8 @@
 
 Two head shapes: tiny (D 32, one state column per lane) and Qwen3.6's (D 128, four). The
 cases cover one request and three on scattered slots, one of them at a position whose ring
-cells were never written.
+cells were never written, and state pools stored in bf16 and fp16, which the kernel and the
+reference read into fp32 and write back rounded.
 """
 
 from __future__ import annotations
@@ -17,14 +18,23 @@ SHAPES = {
     "tiny": dict(num_k_heads=2, num_v_heads=4, key_dim=32, value_dim=32, conv_kernel=4),
     "qwen3_6": dict(num_k_heads=16, num_v_heads=32, key_dim=128, value_dim=128, conv_kernel=4),
 }
-DTYPES = {"bf16": mx.bfloat16, "fp32": mx.float32}
+DTYPES = {"bf16": mx.bfloat16, "fp16": mx.float16, "fp32": mx.float32}
 
 
 @pytest.mark.parametrize(
-    ("shape", "dtype_name", "batch"),
-    [("tiny", "fp32", 1), ("tiny", "bf16", 3), ("qwen3_6", "bf16", 3), ("qwen3_6", "fp32", 1)],
+    ("shape", "dtype_name", "state_dtype_name", "batch"),
+    [
+        ("tiny", "fp32", "fp32", 1),
+        ("tiny", "bf16", "fp32", 3),
+        ("qwen3_6", "bf16", "fp32", 3),
+        ("qwen3_6", "fp32", "fp32", 1),
+        ("qwen3_6", "bf16", "bf16", 3),
+        ("qwen3_6", "bf16", "fp16", 3),
+    ],
 )
-def test_decode_step_matches_reference(shape: str, dtype_name: str, batch: int) -> None:
+def test_decode_step_matches_reference(
+    shape: str, dtype_name: str, state_dtype_name: str, batch: int
+) -> None:
     dtype = DTYPES[dtype_name]
     mx.random.seed(batch)
     spec = SHAPES[shape]
@@ -34,6 +44,7 @@ def test_decode_step_matches_reference(shape: str, dtype_name: str, batch: int) 
     num_slots = 6
     conv_pool = mx.random.normal((num_slots, conv_kernel, conv_dim)).astype(dtype)
     state_pool = 0.5 * mx.random.normal((num_slots, num_v_heads, value_dim, key_dim))
+    state_pool = state_pool.astype(DTYPES[state_dtype_name])
     conv_in = mx.random.normal((batch, conv_dim)).astype(dtype)
     conv_weight = (0.5 * mx.random.normal((conv_dim, conv_kernel))).astype(dtype)
     a = mx.random.normal((batch, num_v_heads)).astype(dtype)
