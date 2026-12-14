@@ -14,11 +14,13 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import JsonValue
 
+from ftmetal.core import SamplingParams
 from ftmetal.effort import (
     KNOWN_REASONING_EFFORTS,
     EffortProfile,
     quantize_effort,
 )
+from ftmetal.message.tokenizer import TokenizeMsg
 from ftmetal.server.api_server import create_app
 from ftmetal.server.model_meta import derive_think_gears
 from ftmetal.tokenizer import TokenizeManager
@@ -35,6 +37,16 @@ GRADES_EFFORT_HEAD = """\
 {{- raise_exception('reasoning_effort must be low, medium or high') }}
 {%- endif %}
 {{- '<|im_start|>system\\nReasoning: ' + effort + '<|im_end|>\\n' }}
+"""
+# Grades every known name on a numeric scale and rejects the rest (Inkling 2 style).
+MAPS_EFFORT_HEAD = """\
+{%- set levels = {'none': 0.0, 'minimal': 0.1, 'low': 0.2, 'medium': 0.7, 'high': 0.9,
+    'xhigh': 0.99, 'max': 0.99} %}
+{%- set effort = reasoning_effort if reasoning_effort is defined else 'high' %}
+{%- if effort not in levels %}
+{{- raise_exception('Unknown reasoning_effort: ' ~ effort) }}
+{%- endif %}
+{{- '<|im_start|>system\\nThinking effort level: ' ~ levels[effort] ~ '<|im_end|>\\n' }}
 """
 # Interpolates any reasoning_strength (muse-glimmer style).
 STRENGTH_LADDER_HEAD = """\
@@ -116,6 +128,11 @@ EFFORT_PROBE_CASES: list[tuple[str | None, EffortProfile]] = [
     (None, IGNORES),
     (GRADES_EFFORT_HEAD, OPENAI_TRIPLE),
     (STRENGTH_LADDER_HEAD, STRENGTH),
+    # xhigh and max render alike, so the default is the highest name that renders as no effort.
+    (
+        MAPS_EFFORT_HEAD,
+        EffortProfile(supported=ALL_EFFORTS, default="high", consumes_effort=True, validates=True),
+    ),
 ]
 
 
@@ -335,6 +352,29 @@ def test_thinking_switch_and_effort_never_contradict(
     prompt = manager.render_template([{"role": "user", "content": "hi"}], None, rendered)
     if manager.thinking_profile().toggleable:
         assert prompt.endswith("<think>\n") == (rendered.get("enable_thinking") is not False)
+
+
+def test_thinking_off_renders_the_none_gear_without_a_switch(tiny_model_dir: Path) -> None:
+    """A template with effort gears and no thinking switch turns thinking off by its none gear."""
+    template = MAPS_EFFORT_HEAD + "{{ messages[0].content }}"
+    (tiny_model_dir / "chat_template.jinja").write_text(template)
+    manager = TokenizeManager(str(tiny_model_dir))
+    assert not manager.thinking_profile().toggleable
+
+    def render(kwargs: dict[str, JsonValue]) -> str:
+        msg = TokenizeMsg(
+            uid=0,
+            text=[{"role": "user", "content": "hi"}],
+            sampling_params=SamplingParams(),
+            chat_template_kwargs=kwargs,
+        )
+        return manager.render_prompt(msg)
+
+    assert "level: 0.9" in render({})
+    assert "level: 0.0" in render({"enable_thinking": False})
+    assert "level: 0.0" in render({"reasoning_effort": "none"})
+    # An effort the request names wins over the switch.
+    assert "level: 0.2" in render({"enable_thinking": False, "reasoning_effort": "low"})
 
 
 # (head of the chat template, supported_reasoning_efforts, default_reasoning_effort)

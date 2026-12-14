@@ -18,10 +18,14 @@ ftm serve --model ~/models/Qwen3.6-35B-A3B-4bit
 | Qwen3.8-Flash-Next | mlx-community: [INT4](https://huggingface.co/mlx-community/Qwen3.8-Flash-Next-4bit) (112 GB) | yes |
 | Gemma 4 26B-A4B | mlx-community: [INT4](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-4bit) (15 GB), [INT6](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-6bit) (22 GB), [INT8](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-8bit) (28 GB); Google: [BF16](https://huggingface.co/google/gemma-4-26B-A4B-it) (52 GB) | yes |
 | Flint | RecursiveSI: [INT4](https://huggingface.co/RecursiveSI/flint-int4) (23 GB); mlx-community: [INT6](https://huggingface.co/mlx-community/flint-oQ6e) (33 GB), [INT8](https://huggingface.co/mlx-community/flint-oQ8e) (42 GB) | no |
+| Inkling 2 Mini | thinkingmachines: [NVFP4](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (20 GB); lmstudio-community: [INT4](https://huggingface.co/lmstudio-community/Inkling-2-Mini-MLX-4bit) (17 GB), [INT6](https://huggingface.co/lmstudio-community/Inkling-2-Mini-MLX-6bit) (18 GB), [INT8](https://huggingface.co/lmstudio-community/Inkling-2-Mini-MLX-8bit) (18 GB); mlx-community: [INT4](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit) (17 GB), [oQ4e](https://huggingface.co/mlx-community/Inkling-2-Mini-oQ4e-mtp) (17 GB) | yes |
 | Ornith-1.5-35B-A3B | ornith-ai: [INT4](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX-4bit) (20 GB), [INT6](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX-6bit) (28 GB), [INT8](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX-8bit) (37 GB), [BF16](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX) (69 GB) | no |
 | Ornith-1.5-122B | ornith-ai: [INT4](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX-4bit) (70 GB), [INT8](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX-8bit) (131 GB), [BF16](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX) (245 GB) | yes |
 
 A model whose experts do not fit in memory serves them from the SSD ([MoE offload](#moe-offload)).
+Inkling 2 Mini's experts are NVFP4 and MXFP8 in every checkpoint above: the INT4, INT6 and INT8
+ones quantize its other weights. oQ4e also stores the MXFP8 experts (its last four layers') in
+4-bit affine quantization.
 
 ## Other checkpoints
 
@@ -34,9 +38,12 @@ checkpoint's `config.json`:
 | Gemma 4 (26B-A4B MoE, 31B dense) | `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` | MLX, Hugging Face, exports |
 | Qwen4 MoE, Qwen3.8-Flash-Next | `Qwen4MoeForConditionalGeneration`, `Qwen4MoeForCausalLM`, `Qwen4ExpForConditionalGeneration`, `Qwen4ExpForCausalLM` | MLX |
 | Flint | `FlintForCausalLM` | MLX |
+| Inkling 2 | `Inkling2LoopForConditionalGeneration` | the release's own, MLX (mlx-vlm, mlx-lm, oMLX oQ) |
 
 - MLX: `mlx_lm.convert` and the like, in bf16, affine quantization including mixed per-layer
-  bits, or the float block modes `mxfp4`, `nvfp4` and `mxfp8`.
+  bits, or the float block modes `mxfp4`, `nvfp4` and `mxfp8`. Inkling 2's converters each
+  write a layout of their own: `mlx_vlm convert`'s, mlx-lm's and oMLX oQ's are served,
+  quantized or not; the draft head some of them copy (`mtp.safetensors`) is not used.
 - Hugging Face: the original bf16 release.
 - Exports: ModelOpt and compressed-tensors NVFP4 and per-tensor FP8, such as
   [nvidia/Qwen3.6-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4).
@@ -48,11 +55,20 @@ Image input needs a `ForConditionalGeneration` checkpoint. GGUF is not served ye
 Images come in OpenAI `image_url`, Anthropic `image` and Responses `input_image` content blocks.
 `--text-model-only` serves a vision checkpoint as text only and frees the vision tower's memory.
 
+`--image-max-tokens` bounds the tokens one image takes; a larger image is scaled down. Inkling 2
+does not resize an image within the bound: every 40x40 pixels are one token (the default bound
+of 4096 tokens is a 2560x2560 image).
+
 ## MoE offload
 
 When a MoE model's experts do not fit in memory, the server keeps them in the checkpoint on disk
 and caches the experts in use. `--moe-strategy` chooses: `auto` (the default) offloads only when
 the experts do not fit, `fused` keeps them all in memory, `offload` always offloads.
+
+Inkling 2 runs twelve of its layers three times a token, each time on the same experts: its
+cache holds at least one token's experts for every run of every layer (384 of its 3072). An
+Inkling 2 checkpoint that stores some layers' experts in affine quantization and the others in
+NVFP4 (oQ4e) is served with its experts in memory only.
 
 By default the KV cache gets its context first (`--num-token`, else 64K tokens) and the expert
 cache gets the rest of the memory; `--moe-cache-size` or `--moe-cache-rate` sets the expert cache

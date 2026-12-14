@@ -10,7 +10,8 @@ paged half too, attention/qsa) or SWA over SWAKVCache, whose rows hold only the 
 step's windows reach, translated to window slots, so the kernels never see out-of-window
 keys (FreeToken translates the whole row and masks); a window layer type that attends
 within images carries the batch's block ends in row positions on its metadata; an
-AttentionSpec passes a layer's learned sinks only, the window and scale being the backend's.
+AttentionSpec passes a layer's learned sinks and its bias by distance only (Inkling 2's
+attention, which FreeToken runs on kernels of its own), the window and scale being the backend's.
 prepare_for_replay swaps a decode batch's page table for its graph's fixed width (FULL,
 QSA: the requests' whole page-table rows; SWA: the window) and max_seqlen_k for that width
 (a window decode row is built that wide), so the flash-decode partition count is fixed per
@@ -235,7 +236,9 @@ class FullAttnBackend(BaseAttnBackend):
         attn_spec: AttentionSpec | None = None,
     ) -> mx.array:
         """q [T, num_heads, D], k / v [T, num_kv_heads, D] -> [T, num_heads, D]; attn_spec's sinks
-        [num_heads], when given, join each head's softmax denominator."""
+        [num_heads], when given, join each head's softmax denominator ([T, num_heads]: each
+        query's own, with a rel_bias), and its rel_bias fp32 [T, num_heads, extent] adds
+        rel_bias[t, h, d] to query t's logit of the key d positions before it, for d < extent."""
         if attn_spec is not None and (
             attn_spec.sliding_window is not None or attn_spec.sm_scale is not None
         ):
@@ -245,7 +248,9 @@ class FullAttnBackend(BaseAttnBackend):
         out_loc = batch.out_loc if metadata.out_loc is None else metadata.out_loc
         self.kvcache.store_kv(k, v, out_loc, layer_id)
         sinks = None if attn_spec is None else attn_spec.sinks
-        return self.attend(q, k, v, layer_id, batch, metadata, sinks)
+        rel_bias = None if attn_spec is None else attn_spec.rel_bias
+        assert sinks is None or sinks.ndim == 1 or rel_bias is not None
+        return self.attend(q, k, v, layer_id, batch, metadata, sinks, rel_bias)
 
     @abstractmethod
     def attend(
@@ -257,6 +262,7 @@ class FullAttnBackend(BaseAttnBackend):
         batch: Batch,
         metadata: FullAttnMetadata,
         sinks: mx.array | None = None,
+        rel_bias: mx.array | None = None,
     ) -> mx.array:
         """Attention of q over the pool (which already holds k / v at out_loc)."""
 

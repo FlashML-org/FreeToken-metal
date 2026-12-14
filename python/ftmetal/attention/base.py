@@ -26,7 +26,10 @@ from ftmetal.core import Batch
 class AttentionSpec:
     sliding_window: int | None = None
     sm_scale: float | None = None
+    # [num_heads], or one row per query [T, num_heads].
     sinks: mx.array | None = None
+    # fp32 [T, num_heads, extent]: each query's logit bias by its distance to the key.
+    rel_bias: mx.array | None = None
 
 
 class BaseAttnBackend(ABC):

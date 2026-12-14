@@ -31,7 +31,12 @@ from ftmetal.engine.config import EngineConfig
 from ftmetal.engine.engine import offload_layers
 from ftmetal.env import read_env
 from ftmetal.launch.run import run_launch
-from ftmetal.models.register import create_model, model_weight_rules, read_checkpoint
+from ftmetal.models.register import (
+    create_model,
+    get_model_spec,
+    model_weight_rules,
+    read_checkpoint,
+)
 from ftmetal.moe.pack import write_pack
 from ftmetal.moe.slot_pools import bank_layouts
 from ftmetal.moe.source import ExpertSource
@@ -261,6 +266,8 @@ def run_pack(argv: list[str]) -> int:
     parser.add_argument("--model", required=True, help="checkpoint directory")
     args = parser.parse_args(argv)
     config = EngineConfig(model_path=args.model)
+    if not get_model_spec(config.architecture).has_offload:
+        raise ValueError(f"{config.architecture} has no MoE offload: nothing reads an expert pack")
     rules = model_weight_rules(config.architecture, config.model_config)
     checkpoint = read_checkpoint(config.architecture, config.model_path)
     # The arrays the offload layers hold themselves (an export's output_scale) stay out.

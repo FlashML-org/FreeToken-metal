@@ -10,7 +10,12 @@ token of a new page gets one, the ones behind a request's window are freed as it
 the rest with the pages on finish. The swa_radix path commits them with the KV to the
 SWARadixCache, which tombstones the slid-out ones; a commit keeps the request's last window
 live and locks it, a finish keeps the prompt's last window live for the next turn, and the
-tree gives window slots back on their own when the pool runs dry. Naive on a model with
+tree gives window slots back on their own when the pool runs dry. A model's window state is
+the third currency, the SWA radix cache's second window tier: a request takes a row for each
+decoded token and for the tail of each prefill chunk, the tail the next chunk reads and the
+retain gap before the prompt's end too, frees its own rows behind the state's window at each
+drain, and commits the rows a resume point reads to the tree with the KV (FreeToken's
+_alloc_state_rows, _free_state_rows and _settle_windows). Naive on a model with
 linear attention holds only the live slot, which a finish or an abort returns to the pool.
 Divergences: host numpy page table and free list (page-aligned token slots); naive's live
 slot comes from the pool's free list at admission (SGLang's HybridReqToTokenPool.alloc and
@@ -38,7 +43,9 @@ from ftmetal.kvcache.hybrid_radix_cache import HybridCacheHandle, HybridRadixCac
 from ftmetal.kvcache.linear_state_pool import LinearStatePool
 from ftmetal.kvcache.radix_cache import EMPTY_IDS, RadixCacheHandle, RadixPrefixCache, align_down
 from ftmetal.kvcache.swa_pool import SWA_RETAIN_GAP, SWAKVCache
-from ftmetal.kvcache.swa_radix_cache import SWACacheHandle, SWARadixCache
+from ftmetal.kvcache.swa_radix_cache import SWACacheHandle, SWAEvictResult, SWARadixCache
+from ftmetal.kvcache.window_spans import LiveSpans, Spans, spans_add, spans_and, spans_sub
+from ftmetal.kvcache.window_state_pool import RESERVED_ROWS, WindowStatePool
 
 CacheType = Literal["naive", "radix", "hybrid_radix", "swa_radix"]
 
@@ -77,6 +84,7 @@ class CacheManager:
         cache_type: CacheType,
         linear_state_pool: LinearStatePool | None = None,
         swa_pool: SWAKVCache | None = None,
+        state_pool: WindowStatePool | None = None,
     ) -> None:
         self.num_pages = num_pages
         self.page_size = page_size
@@ -90,13 +98,17 @@ class CacheManager:
         assert self.is_swa == (swa_pool is not None) or cache_type == "naive", (
             f"the SWA radix cache, or naive, drives a window pool, not {cache_type}"
         )
+        assert state_pool is None or swa_pool is not None, "a window state follows a window pool"
         self.linear_state_pool = linear_state_pool
         self.swa_pool = swa_pool
+        self.state_pool = state_pool
         self.prefix_cache: RadixPrefixCache | HybridRadixCache | SWARadixCache | None = None
         if self.is_hybrid:
             self.prefix_cache = HybridRadixCache(page_size)
         elif swa_pool is not None and self.is_swa:
-            self.prefix_cache = SWARadixCache(page_size, swa_pool.sliding_window)
+            # The window tiers, longest first: the window K/V, then the window state.
+            state_windows = () if state_pool is None else (state_pool.window,)
+            self.prefix_cache = SWARadixCache(page_size, (swa_pool.sliding_window, *state_windows))
         elif cache_type == "radix":
             self.prefix_cache = RadixPrefixCache(page_size)
         self.free_slots = np.arange(num_pages, dtype=np.int32) * page_size
@@ -198,8 +210,8 @@ class CacheManager:
             self.hybrid_parts()[0].inc_lock(handle.node)
         elif self.is_swa:
             assert isinstance(handle, SWACacheHandle)
-            # The unlock stops releasing window locks at this boundary.
-            handle.swa_uuid = self.swa_parts()[0].inc_lock(handle.node)
+            # The unlock stops releasing the window locks at these boundaries.
+            handle.swa_uuid, handle.inner_uuid = self.swa_parts()[0].inc_lock(handle.node)
         else:
             self.radix_cache().inc_lock(handle.node)
 
@@ -210,7 +222,7 @@ class CacheManager:
             self.hybrid_parts()[0].dec_lock(handle.node)
         elif self.is_swa:
             assert isinstance(handle, SWACacheHandle)
-            self.swa_parts()[0].dec_lock(handle.node, handle.swa_uuid)
+            self.swa_parts()[0].dec_lock(handle.node, handle.swa_uuid, handle.inner_uuid)
         else:
             self.radix_cache().dec_lock(handle.node)
 
@@ -231,8 +243,34 @@ class CacheManager:
             evicted = cache.evict_swa(num_slots - pool.swa_available_size)
             if len(evicted.swa_indices) == 0:
                 break
-            pool.free_swa(evicted.swa_indices)
+            self.free_evicted_rows(evicted)
             self.free_pages(evicted.kv_indices)
+
+    def ensure_state_rows(self, num_rows: int) -> None:
+        """Drop the tree's LRU state rows until num_rows are free (or nothing is evictable)."""
+        cache, pool = self.swa_parts()[0], self.state_pool
+        assert pool is not None
+        while pool.available_size < num_rows:
+            evicted = cache.evict_window(2, num_rows - pool.available_size)
+            if len(evicted.window_indices[1]) == 0:
+                break
+            self.free_evicted_rows(evicted)
+            self.free_pages(evicted.kv_indices)
+
+    def free_evicted_rows(self, evicted: SWAEvictResult) -> None:
+        """Return each tier's rows of an eviction to its pool."""
+        pool = self.swa_parts()[1]
+        pool.free_swa(evicted.window_indices[0])
+        if self.state_pool is not None:
+            self.state_pool.free(evicted.window_indices[1])
+
+    def free_window_rows(self, full_slots: np.ndarray) -> None:
+        """Return the rows behind full_slots in every window pool; a slot without one is
+        skipped."""
+        if self.swa_pool is not None:
+            self.swa_pool.free_swa(full_slots)
+        if self.state_pool is not None:
+            self.state_pool.free(full_slots)
 
     def allocate_paged(self, reqs: list[Req]) -> None:
         needed_pages = 0
@@ -244,6 +282,8 @@ class CacheManager:
                 needed_pages += last_page - first_page
                 allocation.append((req.table_idx, first_page, last_page))
         if needed_pages == 0:
+            # A step inside its last page still takes its state rows.
+            self.alloc_state_rows(reqs)
             return
         short_tokens = (needed_pages - len(self.free_slots)) * self.page_size
         if short_tokens > 0:
@@ -267,6 +307,35 @@ class CacheManager:
             start, stop = first_page * self.page_size, last_page * self.page_size
             self.page_table[table_idx, start:stop] = slots
             offset += count
+        self.alloc_state_rows(reqs)
+
+    def alloc_state_rows(self, reqs: list[Req]) -> None:
+        """A state row for each new token of a decode step, but only for the tail of a prefill
+        chunk: the state's window the next chunk reads, and before a prompt's end the retain
+        gap too, counted from the last page boundary a commit can end at."""
+        pool = self.state_pool
+        if pool is None:
+            return
+        spans: list[tuple[Req, int]] = []
+        for req in reqs:
+            lo = req.cached_len
+            if req.device_len <= req.prompt_len:
+                # A chunk that is not the prompt's last is never decoded.
+                reach = pool.window + (SWA_RETAIN_GAP if req.can_decode else 0)
+                reach = div_ceil(reach, self.page_size) * self.page_size
+                lo = max(lo, align_down(req.device_len, self.page_size) - reach)
+            if req.device_len > lo:
+                spans.append((req, lo))
+        if not spans:
+            return
+        slots = np.concatenate(
+            [self.page_table[req.table_idx, lo : req.device_len] for req, lo in spans]
+        )
+        if self.is_swa:
+            self.ensure_state_rows(len(slots))
+        pool.alloc(slots)
+        for req, lo in spans:
+            req.state_live = spans_add(req.state_live, lo, req.device_len)
 
     def evict(self, num_tokens: int) -> None:
         """Evict num_tokens of the prefix cache's unlocked KV into the free list (a shortfall
@@ -282,7 +351,7 @@ class CacheManager:
             cache, pool = self.swa_parts()
             evicted = cache.evict_full(num_tokens)
             kv_indices = evicted.kv_indices
-            pool.free_swa(evicted.swa_indices)
+            self.free_evicted_rows(evicted)
         elif self.cache_type == "radix":
             cache = self.radix_cache()
             kv_indices = cache.evict(min(num_tokens, cache.evictable_size))
@@ -307,8 +376,8 @@ class CacheManager:
         elif finished:
             stop = div_ceil(req.cached_len, self.page_size) * self.page_size
             token_slots = self.page_table[req.table_idx, :stop]
-            if self.swa_pool is not None:
-                self.swa_pool.free_swa(token_slots)
+            self.free_window_rows(token_slots)
+            req.state_live = ()
             if self.linear_state_pool is not None:
                 self.free_req_slots(req)
             self.free_pages(token_slots)
@@ -335,6 +404,54 @@ class CacheManager:
         if stop > start:
             pool.free_swa(self.page_table[req.table_idx, start:stop])
             req.swa_evicted_seqlen = stop
+        if self.state_pool is not None:
+            dead = self.state_dead_spans(req)
+            for lo, hi in dead:
+                self.state_pool.free(self.page_table[req.table_idx, lo:hi])
+            req.state_live = spans_sub(req.state_live, dead)
+
+    def state_dead_spans(self, req: Req) -> Spans:
+        """The request's own state rows no later step reads: behind the state's window of the
+        step in flight, with the window slots' page of margin."""
+        pool = self.state_pool
+        assert pool is not None
+        below = align_down(req.cached_len - pool.window - self.page_size, self.page_size)
+        return spans_and(req.state_live, ((0, below),))
+
+    def state_live_after_drain(self, req: Req) -> Spans:
+        """The own state rows a prefill chunk hands to the next one: its drain, which may
+        still be ahead, frees the rest."""
+        if self.state_pool is None:
+            return ()
+        else:
+            return spans_sub(req.state_live, self.state_dead_spans(req))
+
+    def settle_state_rows(self, req: Req, insert_len: int) -> LiveSpans:
+        """Before a commit with a window state: keep the request's own state rows only where a
+        resume point reads them, the state's window and the retain gap before the prompt's
+        end and before insert_len, inside its live window slots and from a page boundary on,
+        and free its other rows below insert_len. Returns each tier's live spans for the
+        insert."""
+        pool = self.state_pool
+        assert pool is not None
+        swa_live: Spans = ((req.swa_evicted_seqlen, insert_len),)
+        own = spans_and(req.state_live, ((0, insert_len),))
+        # In whole pages, as alloc_state_rows counts it: the page alignment below then leaves a
+        # resume point its window and gap at any page size.
+        reach = div_ceil(pool.window + SWA_RETAIN_GAP, self.page_size) * self.page_size
+        ends = {insert_len, min(align_down(req.prompt_len, self.page_size), insert_len)}
+        kept = spans_and(own, tuple((end - reach, end) for end in sorted(ends)))
+        kept = spans_and(kept, swa_live)
+        aligned = [
+            (div_ceil(lo, self.page_size) * self.page_size, align_down(hi, self.page_size))
+            for lo, hi in kept
+        ]
+        kept = tuple((lo, hi) for lo, hi in aligned if hi > lo)
+        dead = spans_sub(own, kept)
+        for lo, hi in dead:
+            pool.free(self.page_table[req.table_idx, lo:hi])
+        req.state_live = spans_sub(req.state_live, dead)
+        return (swa_live, kept)
 
     def cache_req_radix(self, req: Req, *, finished: bool) -> None:
         """Commit the KV of [0, cached_len) to the radix tree.
@@ -469,36 +586,46 @@ class CacheManager:
         page_indices = self.page_table[req.table_idx, : req.cached_len]
         insert_len = align_down(req.cached_len, self.page_size)
         freed = EMPTY_IDS
+        state_pool = self.state_pool
+        live = None if state_pool is None else self.settle_state_rows(req, insert_len)
         if insert_len > 0:
             inserted = cache.insert(
                 req.input_ids[:insert_len],
                 page_indices[:insert_len],
                 swa_evicted_seqlen=req.swa_evicted_seqlen,
                 update_kv_after_len=old_cached_len,
+                live=live,
             )
-            # Before the free: the moved window slots are the tree's now.
-            pool.move_swa(inserted.swa_targets, inserted.swa_sources)
+            # Before the free: the moved rows are the tree's now.
+            pool.move_swa(inserted.window_targets[0], inserted.window_sources[0])
+            if state_pool is not None:
+                state_pool.move(inserted.window_targets[1], inserted.window_sources[1])
             freed = inserted.freed
         self.unlock(old_handle)
-        pool.free_swa(freed)
+        self.free_window_rows(freed)
         self.free_pages(freed)
+        # The tree took or freed every own state row below insert_len.
+        req.state_live = spans_and(req.state_live, ((insert_len, req.device_len),))
         if finished:
             # Through the page ceiling: allocate_paged gave every slot of the last page a
             # window slot.
             stop = div_ceil(req.cached_len, self.page_size) * self.page_size
             tail = self.page_table[req.table_idx, insert_len:stop]
-            pool.free_swa(tail)
+            self.free_window_rows(tail)
+            req.state_live = ()
             self.free_pages(tail)
             prompt_len = align_down(req.prompt_len, self.page_size)
             if prompt_len > 0:
                 keep_from = align_down(max(prompt_len - window - SWA_RETAIN_GAP, 0), self.page_size)
                 if keep_from > 0:
-                    pool.free_swa(cache.trim_head_swa(req.input_ids[:prompt_len], keep_from))
+                    self.free_window_rows(
+                        cache.trim_head_swa(req.input_ids[:prompt_len], keep_from)
+                    )
                 cache.match_prefix(req.input_ids[:prompt_len])
         else:
             keep_from = align_down(max(insert_len - window - SWA_RETAIN_GAP, 0), self.page_size)
             if keep_from > 0:
-                pool.free_swa(cache.trim_head_swa(req.input_ids[:insert_len], keep_from))
+                self.free_window_rows(cache.trim_head_swa(req.input_ids[:insert_len], keep_from))
             match = cache.match_prefix(req.input_ids[:insert_len])
             # Past the match the row would still name the duplicates the insert freed.
             assert match.cached_len == insert_len, (
@@ -549,12 +676,15 @@ class CacheManager:
         cache."""
         cache_pages = 0
         tree_swa_slots = 0
+        tree_state_rows = 0
         tree_mamba_slots = 0
         if self.is_swa:
             cache = self.swa_parts()[0]
             cache.check_integrity()
             cache_pages = (cache.full_evictable + cache.full_protected) // self.page_size
             tree_swa_slots = cache.swa_evictable + cache.swa_protected
+            if self.state_pool is not None:
+                tree_state_rows = cache.window_evictable[1] + cache.window_protected[1]
         elif self.is_hybrid:
             cache = self.hybrid_parts()[0]
             cache.check_integrity()
@@ -582,6 +712,14 @@ class CacheManager:
             assert free_swa_slots + tree_swa_slots == self.swa_pool.swa_num_tokens - 1, (
                 f"window slots leaked or double freed: free {free_swa_slots} + tree "
                 f"{tree_swa_slots} != {self.swa_pool.swa_num_tokens - 1}"
+            )
+        if self.state_pool is not None:
+            # Every state row but the reserved ones is free or held by a tree node at level 2.
+            free_rows = self.state_pool.available_size
+            num_rows = self.state_pool.num_rows - RESERVED_ROWS
+            assert free_rows + tree_state_rows == num_rows, (
+                f"state rows leaked or double freed: free {free_rows} + tree "
+                f"{tree_state_rows} != {num_rows}"
             )
 
 

@@ -141,6 +141,7 @@ class Scheduler:
             cache_type,
             self.engine.ctx.linear_state_pool,
             self.engine.ctx.swa_pool,
+            self.engine.ctx.window_state_pool,
         )
         self.decode_manager = DecodeManager(config.page_size)
         self.prefill_manager = PrefillManager(

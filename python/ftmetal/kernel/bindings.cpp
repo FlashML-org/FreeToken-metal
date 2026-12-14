@@ -118,6 +118,7 @@ NB_MODULE(_C, m) {
       "num_simdgroups"_a,
       "scale"_a,
       "sinks"_a.none() = nb::none(),
+      "rel_bias"_a.none() = nb::none(),
       nb::kw_only(),
       "stream"_a = nb::none(),
       "Paged flash-decode of one query per request over its first seq_lens[b] keys; returns [B, Hq, D].");
@@ -142,6 +143,7 @@ NB_MODULE(_C, m) {
       "scale"_a,
       "block_ends"_a.none() = nb::none(),
       "sinks"_a.none() = nb::none(),
+      "rel_bias"_a.none() = nb::none(),
       nb::kw_only(),
       "stream"_a = nb::none(),
       "Paged causal flash-attention of each tile's queries over its request's keys; returns [T, Hq, D].");
@@ -545,15 +547,17 @@ NB_MODULE(_C, m) {
           "layer_id"_a,
           "order"_a = std::vector<int32_t>(),
           "reads_ahead"_a = -1,
+          "buffer_id"_a = -1,
           nb::call_guard<nb::gil_scoped_release>(),
-          "Start reading the layer's absent experts into its prefill buffer, in order (every "
-          "expert once; empty: expert order), only those among its first reads_ahead "
-          "(negative: all) before its routing; returns its slot map.")
+          "Start reading the layer's absent experts into prefill buffer buffer_id (negative: "
+          "layer_id % 2), in order (every expert once; empty: expert order), only those among "
+          "its first reads_ahead (negative: all) before its routing; returns its slot map.")
       .def(
           "route_prefill_layer",
           &ftmetal::ExpertService::route_prefill_layer,
           "layer_id"_a,
           "routed"_a,
+          "buffer_id"_a = -1,
           nb::call_guard<nb::gil_scoped_release>(),
           "Drop the layer's prefill buffer loads of the experts not in routed that have not "
           "begun and queue the routed ones not queued yet; returns how many it dropped.")
@@ -561,6 +565,7 @@ NB_MODULE(_C, m) {
           "wait_prefill_layer",
           &ftmetal::ExpertService::wait_prefill_layer,
           "layer_id"_a,
+          "buffer_id"_a = -1,
           nb::call_guard<nb::gil_scoped_release>(),
           "Wait for the layer's prefill buffer reads.")
       .def(

@@ -11,7 +11,8 @@ raises ValueError; active_encoders is computed here, for get_mm_processor and En
 alike, and a checkpoint without config.json or with an unknown architecture serves no
 encoder, nor one whose tower weights are missing or stored under another prefix (it is
 served text only); an MMProcessor may set default_image_max_tokens, which get_mm_processor
-applies when --image-max-tokens is absent (FreeToken keeps the checkpoint's limit).
+applies when --image-max-tokens is absent (FreeToken keeps the checkpoint's limit); to_rgb
+is a hook, so a family whose image processor blends transparent pixels sees them.
 """
 
 from __future__ import annotations
@@ -148,6 +149,10 @@ class MMProcessor(ABC):
         """Token ids from config.json, pixel parameters from the processor config file and
         the token budget from mm; refuses a budget the family cannot honor."""
 
+    def to_rgb(self, image: Image.Image) -> Image.Image:
+        """A decoded image in RGB; an alpha channel is dropped."""
+        return image.convert("RGB")
+
     @abstractmethod
     def process(self, images: list[Image.Image]) -> list[MMItem]:
         """One MMItem per RGB image with feature and hash; offsets are assigned by apply."""
@@ -186,7 +191,7 @@ class MMProcessor(ABC):
             # Pillow's decoders raise more than OSError on malformed bytes; any of it is this
             # request's failure, which the tokenizer worker reports instead of dying.
             try:
-                rgb_images.append(Image.open(io.BytesIO(raw)).convert("RGB"))
+                rgb_images.append(self.to_rgb(Image.open(io.BytesIO(raw))))
             except Exception as exc:
                 raise ValueError(f"could not decode image: {exc}") from exc
         items = self.process(rgb_images)

@@ -31,14 +31,13 @@ import pytest
 from mlx.utils import tree_flatten
 
 from ftmetal.engine.config import EngineConfig
+from ftmetal.engine.engine import offload_layers
 from ftmetal.kernel._ext import _C
 from ftmetal.layers.moe import MoELayer, OffloadMoELayer
 from ftmetal.layers.quantization.config import AffineScheme, FpBlockScheme
 from ftmetal.layers.quantization.moe import ExpertSchemes
 from ftmetal.models.loader import apply_rules, load_checkpoint
-from ftmetal.models.qwen3_5_moe.model import schemes_of
-from ftmetal.models.qwen3_5_moe.weight import GATE_UP_PARTS
-from ftmetal.models.register import model_weight_rules, read_checkpoint
+from ftmetal.models.register import create_model, model_weight_rules, read_checkpoint
 from ftmetal.moe.offload_cache import OffloadMoeCache
 from ftmetal.moe.slot_pools import (
     MoeCachePolicy,
@@ -46,6 +45,7 @@ from ftmetal.moe.slot_pools import (
     PrefillBufferPlacement,
     VictimMemoryKind,
     bank_layouts,
+    min_cache_size,
     plan_slot_layout,
 )
 from ftmetal.moe.source import ExpertSource
@@ -884,6 +884,49 @@ def test_prefill_buffer_protocol(tmp_path: Path) -> None:
     assert cache.ensure_experts(1, [3], 1) == [5]
 
 
+def test_a_looped_forward_reads_each_call_into_its_step_buffer(tmp_path: Path) -> None:
+    """Layers 2 and 1 run twice: a call's buffer is its step's, not its layer's, the layer after
+    a call is the order's, and a layer read again into the buffer that held it is read anew."""
+    order = (0, 2, 1, 2, 1, 3)
+    spec = Case(4, 8, 128, 64, 28, True, buffer_placement="dedicated").spec
+    directory = tmp_path / "checkpoint"
+    cache, source = build_cache(
+        directory,
+        spec,
+        cache_size=28,
+        prefill_overlap=True,
+        buffer_placement="dedicated",
+        layer_order=order,
+    )
+    assert cache.layer_order == order
+    # 12 slots beside the buffers, over 6 calls: 2 a call, the layers run twice 4.
+    assert [pool.num_slots for pool in cache.slot_layout.pools] == [2, 2, 4, 4]
+    reference = apply_rules(read_state(directory, spec)[0], checkpoint_rules(spec))
+    expected = expected_rows(cache, reference, source.layer_prefixes)
+    cache.fill_initial()
+    resident = resident_rows(cache)
+    absent = [8 - sum(layer == layer_id for layer, _ in resident) for layer_id in range(4)]
+    for step, layer_id in enumerate(order):
+        assert cache.prefill_step(layer_id) == step
+        next_layer = cache.next_prefill_layer(step)
+        assert next_layer == (order[step + 1] if step + 1 < len(order) else None)
+        every_expert = mx.arange(8, dtype=mx.int32)[None]
+        cache.route_prefill_layer(layer_id, every_expert, None, step)
+        expert_bytes = cache.expert_bytes(layer_id, step)
+        offsets = np.concatenate([np.array(v) for v in expert_bytes.values()], axis=1)
+        buffered = [expert for expert in range(8) if (layer_id, expert) not in resident]
+        for row, expert in enumerate(buffered):
+            in_buffer = (step % 2) * cache.buffer_bytes + row * cache.destinations[layer_id, :, 1]
+            assert (offsets[expert] == in_buffer).all(), (step, expert)
+        check_rows(cache, expected, {(layer_id, expert): offsets[expert] for expert in range(8)})
+        cache.end_prefill_layer(layer_id, mx.zeros((1,)), step)
+    # Every visit read the layer's absent experts.
+    visits = [order.count(layer_id) for layer_id in range(4)]
+    assert cache.stats().experts_read == [a * v for a, v in zip(absent, visits, strict=True)]
+    with pytest.raises(AssertionError, match="ran out of its order"):
+        cache.prefill_step(2)
+
+
 def test_read_failure_poisons_the_cache(tmp_path: Path) -> None:
     case = Case(2, 4, 128, 64, 4, False)
     cache, _, _ = build(tmp_path / "checkpoint", case)
@@ -973,6 +1016,14 @@ def test_offload_layer_holds_its_resident_arrays_alone() -> None:
                 "down_proj.output_scale": ((8, 1, 1), mx.float32),
             },
         ),
+        # Gate and up rows interleaved in one bank: one scale an expert for both.
+        (
+            ExpertSchemes(exported, exported, exported, is_gate_up_interleaved=True),
+            {
+                "gate_up_proj.output_scale": ((8, 1, 1), mx.float32),
+                "down_proj.output_scale": ((8, 1, 1), mx.float32),
+            },
+        ),
     ]:
         layer = OffloadMoELayer(0, 8, 2, 128, 64, schemes=schemes)
         parameters = {
@@ -980,6 +1031,45 @@ def test_offload_layer_holds_its_resident_arrays_alone() -> None:
             for key, value in dict(tree_flatten(layer.parameters())).items()
         }
         assert parameters == expected
+
+
+def test_interleaved_gate_up_rows_are_the_halves_permuted() -> None:
+    """A bank whose rows 2i and 2i + 1 are gate row i and up row i gives the outputs of the
+    bank of halves over the same rows, in every activation and every expert scheme."""
+    rng = np.random.default_rng(5)
+    halves = mx.array(rng.normal(0.0, 0.1, (8, 128, 128)).astype(np.float32))
+    down = mx.array(rng.normal(0.0, 0.1, (8, 128, 64)).astype(np.float32))
+    interleaved = mx.stack([halves[:, :64], halves[:, 64:]], axis=2).reshape(8, 128, 128)
+    x = mx.array(rng.normal(0.0, 1.0, (5, 128)).astype(np.float32))
+    indices = mx.array(rng.integers(0, 8, (5, 2)).astype(np.int32))
+    weights = mx.array(rng.uniform(0.1, 1.0, (5, 2)).astype(np.float32))
+    for scheme in (None, FpBlockScheme("nvfp4"), FpBlockScheme("mxfp8")):
+        outputs = []
+        for is_interleaved, gate_up in ((False, halves), (True, interleaved)):
+            schemes = ExpertSchemes(scheme, scheme, scheme, is_gate_up_interleaved=is_interleaved)
+            layer = MoELayer(
+                8,
+                2,
+                128,
+                64,
+                schemes=schemes,
+                activation="softcap_silu",
+                softcaps=(4.0, 25.0),
+                dtype=mx.float32,
+            )
+            arrays = {"gate_up_proj": gate_up, "down_proj": down}
+            for name, array in arrays.items():
+                if scheme is None:
+                    layer[name]["weight"] = array
+                else:
+                    words, scales = mx.quantize(array, mode=scheme.mode)[:2]
+                    layer[name]["weight"], layer[name]["scales"] = words, scales
+            outputs.append(layer.forward(x, weights, indices))
+        assert mx.array_equal(*outputs), scheme
+        assert mx.abs(outputs[0]).max().item() > 0.01
+    four = AffineScheme(4, 64)
+    with pytest.raises(AssertionError):
+        ExpertSchemes(four, None, four, is_gate_up_interleaved=True)
 
 
 def test_offload_refuses_float_inputs_off_its_tile() -> None:
@@ -1011,29 +1101,26 @@ def test_real_checkpoint_rows() -> None:
     model_config = config.model_config
     rules = model_weight_rules(config.architecture, model_config)
     checkpoint = read_checkpoint(config.architecture, MODEL_PATH)
-    # The engine's offload layout: gate and up apart in every layer once one keeps them apart.
+    # The engine's offload layout: gate and up apart in every layer once one keeps them apart;
+    # the family's own offload layers name it, their placeholders never evaluated.
     is_apart = any(rules.is_expert(module) for module in rules.unfused)
-    method_layouts = [
-        moe_layout(
-            model_config.hidden_size,
-            model_config.moe_intermediate_size,
-            ExpertSchemes(
-                *schemes_of(
-                    model_config,
-                    f"model.layers.{layer_id}.mlp.experts",
-                    (*GATE_UP_PARTS, "down_proj"),
-                ),
-                is_gate_up_apart=is_apart,
-            ),
-        )
-        for layer_id in range(model_config.num_moe_layers)
-    ]
+    offload_config = replace(model_config, moe_strategy="offload", is_expert_gate_up_apart=is_apart)
+    model = create_model(config.architecture, offload_config, config.dtype)
+    method_layouts = [layer.quant_method.layout() for layer in offload_layers(model)]
     layouts, resident = bank_layouts(method_layouts)
     source = ExpertSource(MODEL_PATH, rules, checkpoint.state, checkpoint.expert_bytes, resident)
     top_k = model_config.num_experts_per_tok
+    layer_order = model_config.moe_layer_order
     cache = OffloadMoeCache(
         slot_layout=plan_slot_layout(
-            source.num_layers * top_k,
+            min_cache_size(
+                source.num_layers,
+                source.num_experts,
+                top_k,
+                prefill_overlap=False,
+                buffer_placement="overlay",
+                layer_order=layer_order,
+            ),
             layouts,
             source.num_experts,
             top_k,
@@ -1041,6 +1128,7 @@ def test_real_checkpoint_rows() -> None:
             counts=None,
             prefill_overlap=False,
             buffer_placement="overlay",
+            layer_order=layer_order,
         ),
         source=source,
         prefill_overlap=False,
@@ -1054,8 +1142,9 @@ def test_real_checkpoint_rows() -> None:
         apart = {f"{prefix}.experts.gate_up_proj" for prefix in source.layer_prefixes}
         rules = replace(rules, unfused=rules.unfused | apart)
     reference = apply_rules(checkpoint.state, rules)
-    checked = [(0, [0, 1, 2, source.num_experts - 1])]
-    checked += [(layer_id, [17, 18, 100]) for layer_id in range(1, source.num_layers)]
+    last = source.num_experts - 1
+    checked = [(0, [0, 1, 2, last])]
+    checked += [(layer_id, [17, 18, min(100, last)]) for layer_id in range(1, source.num_layers)]
     for layer_id, expert_ids in checked:
         # One layer's experts at a time: the whole checkpoint is tens of GiB.
         expected = expected_rows(cache, reference, source.layer_prefixes, [layer_id])

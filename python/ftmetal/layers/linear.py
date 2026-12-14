@@ -37,12 +37,19 @@ class Linear(BaseOP):
         *,
         scheme: QuantScheme | None = None,
         dtype: mx.Dtype = mx.bfloat16,
+        out_dtype: mx.Dtype | None = None,
     ) -> None:
+        """out_dtype: an unquantized product's dtype when wider than dtype, summed in it."""
         super().__init__()
+        assert out_dtype is None or scheme is None, "a quantized product is in the layer's dtype"
         self.input_size = input_size
         self.output_size = output_size
         cfg = LinearConfig(
-            in_features=input_size, out_features=output_size, scheme=scheme, dtype=dtype
+            in_features=input_size,
+            out_features=output_size,
+            scheme=scheme,
+            dtype=dtype,
+            out_dtype=out_dtype,
         )
         self.quant_method = linear_method(cfg)
         self.quant_method.create_weights(self)

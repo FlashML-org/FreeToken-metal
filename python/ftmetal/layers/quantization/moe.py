@@ -1,18 +1,20 @@
 """MoE methods: a layer's expert banks for its schemes, and its expert forward.
 
-Port of FreeToken layers/quantization/moe/ (MoEConfig, MoEMethod and its unquantized method,
-with their kernel's layout and apply). Divergences: moe_method picks the method instead of the
-(kind, layer kind) registry, with no kernel table, pack or finalize step, since the banks load
-straight from the checkpoint's MLX tensors; gate, up and down may each have their own scheme,
-so a method gathers each projection by its scheme, and gate and up are two banks when theirs
-differ; the forward is MLX's gather ops around the moe_align / moe_combine kernels instead of
-one fused kernel; one layer's quantized projections are of one kind (affine or float block).
-A method reads its experts from resident banks (apply), from an offload pool's slot rows, keyed
-like the layout (apply_slots), and from an offload cache's raw byte banks at each expert's byte
-offsets (apply_sorted, on the expert-sorted kernels); a resident array (an export's
+Port of FreeToken layers/quantization/moe/ (MoEConfig, MoEMethod and its unquantized method, with
+their kernel's layout and apply). Divergences: moe_method picks the method instead of the (kind,
+layer kind) registry, with no kernel table, pack or finalize step, since the banks load straight
+from the checkpoint's MLX tensors; gate, up and down may each have their own scheme, so a method
+gathers each projection by its scheme, and gate and up are two banks when theirs differ; a
+checkpoint that stores gate and up rows interleaved keeps them so in one bank, whose outputs the
+activation takes apart (FreeToken's host banks take the rows apart, which an offload cache reading
+the checkpoint in place cannot); the forward is MLX's gather ops around the moe_align / moe_combine
+kernels instead of one fused kernel; one layer's quantized projections are of one kind (affine or
+float block). A method reads its experts from resident banks (apply), from an offload pool's slot
+rows, keyed like the layout (apply_slots), and from an offload cache's raw byte banks at each
+expert's byte offsets (apply_sorted, on the expert-sorted kernels); a resident array (an export's
 output_scale, FreeToken's resident BankSpec) stays the layer's and is indexed by expert in all
-three. An offload pool's affine rows may hold pair codes (an expert pack's, moe/pack.py) in place
-of their scales and biases, which the pair-code kernels look up in the layer's pair table of
+three. An offload pool's affine rows may hold pair codes (an expert pack's, moe/pack.py) in place of
+their scales and biases, which the pair-code kernels look up in the layer's pair table of
 2^code_bits rows. An affine offload decode may instead run on its issued lookup
 (layers/quantization/moe_pending.py).
 """
@@ -36,7 +38,7 @@ from ftmetal.kernel.moe.gather_sorted import (
     gather_qmm_sorted_pair_codes,
 )
 from ftmetal.kernel.moe.moe_align import ExpertAlignment, moe_align, moe_combine
-from ftmetal.layers.activation import gelu_tanh_and_mul, silu_and_mul
+from ftmetal.layers.activation import gelu_tanh_and_mul, silu_and_mul, softcap_silu_and_mul
 from ftmetal.layers.base import BaseOP
 from ftmetal.layers.quantization.config import AffineScheme, BankSpec, FpBlockScheme, QuantScheme
 from ftmetal.layers.quantization.linear import scale_output
@@ -55,6 +57,14 @@ class ExpertSchemes:
     down: QuantScheme | None
     # Gate and up as two banks even in one scheme.
     is_gate_up_apart: bool = field(default=False, kw_only=True)
+    # One gate|up bank whose rows interleave them, row 2i gate row i and row 2i + 1 up row i
+    # (FreeToken's interleaved), as a checkpoint stores it: its outputs split by element.
+    is_gate_up_interleaved: bool = field(default=False, kw_only=True)
+
+    def __post_init__(self) -> None:
+        assert not self.is_gate_up_interleaved or (
+            self.gate == self.up and not self.is_gate_up_apart
+        ), "interleaved gate and up rows are one bank in one scheme"
 
     @classmethod
     def uniform(cls, scheme: QuantScheme | None) -> ExpertSchemes:
@@ -76,6 +86,10 @@ class ExpertSchemes:
         return {**gate_up, "down_proj": (intermediate_size, hidden_size, self.down)}
 
 
+# An expert's gated activation: act(gate x) * up x, softcap_silu's softcapping both.
+MoEActivation = Literal["silu", "gelu_tanh", "softcap_silu"]
+
+
 @dataclass(frozen=True, kw_only=True)
 class MoEConfig:
     """What a MoE method sizes and computes by: the layer's shape, activation and float dtype,
@@ -87,11 +101,13 @@ class MoEConfig:
     hidden: int
     intermediate: int
     schemes: ExpertSchemes
-    activation: Literal["silu", "gelu_tanh"]
+    activation: MoEActivation
     dtype: mx.Dtype
     # resident: the layer's own banks; offload: an offload cache's slot rows, beside the
     # layer's resident arrays.
     strategy: Literal["resident", "offload"]
+    # softcap_silu's (gate cap, up cap), FreeToken's alpha and limit.
+    softcaps: tuple[float, float] | None = None
 
 
 class ExpertProjection(Protocol):
@@ -195,8 +211,15 @@ class MoEMethod(ABC):
             project(projection, x) for projection in self.projections if projection != "down_proj"
         ]
         gate_up = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=-1)
-        act_and_mul = silu_and_mul if self.cfg.activation == "silu" else gelu_tanh_and_mul
-        return project("down_proj", act_and_mul(gate_up))
+        is_interleaved = self.cfg.schemes.is_gate_up_interleaved
+        if self.cfg.activation == "softcap_silu":
+            assert self.cfg.softcaps is not None, "softcap_silu takes its two caps"
+            act = softcap_silu_and_mul(gate_up, *self.cfg.softcaps, is_interleaved)
+        elif self.cfg.activation == "silu":
+            act = silu_and_mul(gate_up, is_interleaved)
+        else:
+            act = gelu_tanh_and_mul(gate_up, is_interleaved)
+        return project("down_proj", act)
 
     def apply(
         self,
@@ -476,7 +499,8 @@ class AffineMoEMethod(UnquantizedMoEMethod):
 class FpBlockMoEMethod(UnquantizedMoEMethod):
     """Experts in an MLX float block mode; a projection the checkpoint keeps in bf16 gathers as
     the unquantized method's. An output_scale is one float32 per expert and fused part,
-    [parts, 1]: gate's and up's apply to their outputs, down's to each pair's routing weight."""
+    [parts, 1]: gate's and up's apply to their outputs, down's to each pair's routing weight;
+    interleaved gate and up rows are one part under one scale."""
 
     def projection_layout(self, projection: str) -> dict[str, BankSpec]:
         input_size, output_size, scheme = self.projections[projection]
@@ -486,7 +510,8 @@ class FpBlockMoEMethod(UnquantizedMoEMethod):
             assert isinstance(scheme, FpBlockScheme), f"{projection} is not float block quantized"
             layout = scheme.layout(input_size, output_size, self.cfg.dtype)
             if scheme.has_output_scale:
-                parts = 2 if projection == "gate_up_proj" else 1
+                is_fused = projection == "gate_up_proj"
+                parts = 2 if is_fused and not self.cfg.schemes.is_gate_up_interleaved else 1
                 layout["output_scale"] = BankSpec((parts, 1), mx.float32, scheme, resident=True)
             return layout
 
@@ -602,6 +627,7 @@ __all__ = [
     "ExpertProjection",
     "ExpertSchemes",
     "FpBlockMoEMethod",
+    "MoEActivation",
     "MoEConfig",
     "MoEMethod",
     "SharedExpertForward",

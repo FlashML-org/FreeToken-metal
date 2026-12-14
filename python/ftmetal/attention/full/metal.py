@@ -5,7 +5,8 @@ Both attend straight over the pool through the page table: store_kv has already 
 this step's keys, and seq_lens counts them. A window row starts at the oldest key its
 queries see, so decode reads the whole row and prefill masks within it. A prefill
 batch's flash_prefill tiles are planned once in prepare_metadata and shared by every
-layer of the type.
+layer of the type. Both kernels take a bias by distance and each query's own sinks
+(attention/full/rel_bias.py is their MLX oracle).
 """
 
 from __future__ import annotations
@@ -68,6 +69,7 @@ class FullAttnMetalBackend(FullAttnBackend):
         batch: Batch,
         metadata: FullAttnMetadata,
         sinks: mx.array | None = None,
+        rel_bias: mx.array | None = None,
     ) -> mx.array:
         if metadata.max_seqlen_q == 1:
             return flash_decode(
@@ -80,6 +82,7 @@ class FullAttnMetalBackend(FullAttnBackend):
                 self.table_page_size,
                 self.scale,
                 sinks,
+                rel_bias,
             )
         else:
             assert isinstance(metadata, MetalAttnMetadata) and metadata.prefill_tiles is not None
@@ -94,6 +97,7 @@ class FullAttnMetalBackend(FullAttnBackend):
                 self.sliding_window,
                 block_ends=metadata.block_ends,
                 sinks=sinks,
+                rel_bias=rel_bias,
             )
 
 

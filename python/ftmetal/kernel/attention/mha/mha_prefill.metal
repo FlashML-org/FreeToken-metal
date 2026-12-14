@@ -34,7 +34,9 @@
 // mha_prefill_merge, grid (32 * M, HKV, num_tiles): one simdgroup per query row merges the
 // row's partitions by log-sum-exp.
 // With SINKS each query head's learned logit, unscaled, joins the softmax's denominator where
-// the output is written (one pass, or the merge).
+// the output is written (one pass, or the merge); SINKS == 2 reads each query token's own row.
+// With REL_BIAS a visible key d positions before its query adds the query head's bias[d] to
+// its logit, unscaled, for d below the table's extent.
 #define MMA_SIMDGROUP 0
 #define MMA_MPP 1
 #define MMA {{MMA}}
@@ -58,6 +60,7 @@ using namespace metal;
 #define BLOCKS {{BLOCKS}}
 #define QSA {{QSA}}
 #define SINKS {{SINKS}}
+#define REL_BIAS {{REL_BIAS}}
 #define M (8 * NSG / DS)
 #define DH (D / DS)
 // Columns staged per pass.
@@ -264,7 +267,8 @@ inline void stage_value(
 // [num_tokens] int32 (BLOCKS only); QSA only: 10 qsa_blocks [num_tiles, list_width] int32,
 // 11 qsa_counts [num_tiles] int32, 12 qsa_bits [num_tokens, bits_width] uint32 (bit b of a
 // query's row: it sees QSA block b), 13 list_width, 14 bits_width; SINKS only, one pass:
-// 15 sinks [HKV * G].
+// 15 sinks [HKV * G] ([num_tokens, HKV * G] with SINKS == 2); REL_BIAS only: 16 rel_bias
+// [num_tokens, HKV * G, extent] fp32, 17 extent.
 #if BLOCKS
 #define BLOCK_ENDS_ARG , device const int* block_ends [[buffer(9)]]
 #define BLOCK_ENDS block_ends
@@ -283,6 +287,14 @@ inline void stage_value(
 #else
 #define QSA_ARGS
 #define QSA_LISTS nullptr, nullptr, nullptr, 0, 0
+#endif
+#if REL_BIAS
+#define REL_BIAS_ARGS \
+  , device const float* rel_bias [[buffer(16)]], constant const int& rel_extent [[buffer(17)]]
+#define REL_BIAS_TABLE rel_bias, rel_extent
+#else
+#define REL_BIAS_ARGS
+#define REL_BIAS_TABLE nullptr, 0
 #endif
 #if SINKS
 #define TILE_SINKS_ARG , device const T* sinks [[buffer(15)]]
@@ -308,6 +320,8 @@ inline void mha_prefill_tile(
     int qsa_list_width,
     int qsa_bits_width,
     device const T* sinks,
+    device const float* rel_bias,
+    int rel_extent,
     device T* out,
     device float* part_acc,
     device float* part_ml,
@@ -363,6 +377,8 @@ inline void mha_prefill_tile(
   const uint group_first_position = q_pos0 + min(row_group * 8 / G, q_count - 1);
   const uint group_last_position = q_pos0 + min((row_group * 8 + 7) / G, q_count - 1);
   const size_t q_offset = ((size_t)(q_row0 + token) * HKV * G + head) * D + column0;
+  const device float* bias_row =
+      REL_BIAS ? rel_bias + ((size_t)(q_row0 + token) * HKV * G + head) * rel_extent : nullptr;
 
   T q_lane[O_LANE];
   UNROLL for (int i = 0; i < O_LANE; i += 2) {
@@ -428,11 +444,16 @@ inline void mha_prefill_tile(
     // block, each key also by its QSA block's bit.
     const bool needs_mask = QSA > 0 || k0 + BK - 1 > group_first_position ||
         (W > 0 && k0 + W <= group_last_position);
+    // Blocks wholly at the table's extent or farther from the group's queries add no bias.
+    const bool has_bias = REL_BIAS && k0 + BK + rel_extent > group_first_position + 1;
     float block_max = -INFINITY;
     UNROLL for (int i = 0; i < S_LANE; ++i) {
       float score = s[i] * scale_log2e;
       const uint key =
           key_position(k0 + element_coord<STile>(lane, i).x, kv_end, num_keys, qsa_list);
+      if (has_bias && key <= position && position - key < (uint)rel_extent) {
+        score += bias_row[position - key] * M_LOG2E_F;
+      }
       if (needs_mask &&
           ((key > position && key >= row_block_end) || (W > 0 && key + W <= position))) {
         score = -INFINITY;
@@ -489,7 +510,9 @@ inline void mha_prefill_tile(
     }
   } else if (row_valid) {
     // Every valid row sees its own key, so m is finite.
-    const float denominator = SINKS ? l + fast::exp2(float(sinks[head]) * M_LOG2E_F - m) : l;
+    const size_t sink_index = SINKS == 2 ? (size_t)(q_row0 + token) * HKV * G + head : head;
+    const float denominator =
+        SINKS ? l + fast::exp2(float(sinks[sink_index]) * M_LOG2E_F - m) : l;
     const float inv_l = 1.0f / denominator;
     UNROLL for (int i = 0; i < O_LANE; i += 2) {
       *(device Vec2*)(out + q_offset + element_coord<OTile>(lane, i).x) =
@@ -506,15 +529,16 @@ inline void mha_prefill_tile(
     device const int4* tiles [[buffer(4)]],
     device T* out [[buffer(5)]],
     constant const int& max_pages [[buffer(7)]],
-    constant const float& scale_log2e [[buffer(8)]] BLOCK_ENDS_ARG QSA_ARGS TILE_SINKS_ARG,
+    constant const float& scale_log2e [[buffer(8)]] BLOCK_ENDS_ARG QSA_ARGS TILE_SINKS_ARG
+        REL_BIAS_ARGS,
     uint3 tgpig [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup T kv_tg[KV_SHARED ? KV_SHARED_SIZE : K_SIZE + V_SIZE];
   threadgroup float2 s_tg[DS > 1 ? NSG * S_LANE / 2 * 32 : 1];
   mha_prefill_tile<false>(
-      q, k_cache, v_cache, page_table, tiles, BLOCK_ENDS, QSA_LISTS, TILE_SINKS, out, nullptr,
-      nullptr, max_pages, scale_log2e, tgpig.x, tgpig.y, 0, 1, sg, lane, kv_tg,
+      q, k_cache, v_cache, page_table, tiles, BLOCK_ENDS, QSA_LISTS, TILE_SINKS, REL_BIAS_TABLE,
+      out, nullptr, nullptr, max_pages, scale_log2e, tgpig.x, tgpig.y, 0, 1, sg, lane, kv_tg,
       kv_tg + (KV_SHARED ? 0 : K_SIZE), s_tg);
 }
 
@@ -527,7 +551,7 @@ inline void mha_prefill_tile(
     device float* part_acc [[buffer(5)]],
     device float* part_ml [[buffer(6)]],
     constant const int& max_pages [[buffer(7)]],
-    constant const float& scale_log2e [[buffer(8)]] BLOCK_ENDS_ARG QSA_ARGS,
+    constant const float& scale_log2e [[buffer(8)]] BLOCK_ENDS_ARG QSA_ARGS REL_BIAS_ARGS,
     uint3 tgpig [[threadgroup_position_in_grid]],
     uint3 tptg [[threadgroups_per_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -535,13 +559,13 @@ inline void mha_prefill_tile(
   threadgroup T kv_tg[KV_SHARED ? KV_SHARED_SIZE : K_SIZE + V_SIZE];
   threadgroup float2 s_tg[DS > 1 ? NSG * S_LANE / 2 * 32 : 1];
   mha_prefill_tile<true>(
-      q, k_cache, v_cache, page_table, tiles, BLOCK_ENDS, QSA_LISTS, nullptr, nullptr, part_acc,
-      part_ml, max_pages, scale_log2e, tgpig.x, tgpig.y, tgpig.z, tptg.z, sg, lane, kv_tg,
-      kv_tg + (KV_SHARED ? 0 : K_SIZE), s_tg);
+      q, k_cache, v_cache, page_table, tiles, BLOCK_ENDS, QSA_LISTS, nullptr, REL_BIAS_TABLE,
+      nullptr, part_acc, part_ml, max_pages, scale_log2e, tgpig.x, tgpig.y, tgpig.z, tptg.z, sg,
+      lane, kv_tg, kv_tg + (KV_SHARED ? 0 : K_SIZE), s_tg);
 }
 
 // Buffers: 0 part_acc, 1 part_ml (as above), 2 tiles, 3 out [num_tokens, HKV * G, D],
-// 4 the partition count P, 5 sinks [HKV * G] (SINKS only).
+// 4 the partition count P, 5 sinks [HKV * G] or [num_tokens, HKV * G] (SINKS only).
 [[kernel]] void mha_prefill_merge(
     device const float* part_acc [[buffer(0)]],
     device const float* part_ml [[buffer(1)]],
@@ -562,7 +586,8 @@ inline void mha_prefill_tile(
   float m_max = -INFINITY;
   for (int p = 0; p < num_partitions; ++p) m_max = max(m_max, part_ml[(first_row + p * M) * 2]);
 #if SINKS
-  const float sink = static_cast<float>(sinks[kv_head * G + row % G]) * M_LOG2E_F;
+  const size_t sink_row = SINKS == 2 ? (size_t)(tile.y + row / G) * HKV * G : 0;
+  const float sink = static_cast<float>(sinks[sink_row + kv_head * G + row % G]) * M_LOG2E_F;
   m_max = max(m_max, sink);
 #endif
   float l_sum = 0.0f;

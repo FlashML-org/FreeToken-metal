@@ -41,12 +41,17 @@ class RadixTreeNode:
         # node's end boundary, with its own lock count. split_at leaves it on the suffix.
         self.mamba_value: int | None = None
         self.mamba_ref_count = 0
-        # The SWA cache's second currency is the window slots behind value: a tombstone's were
-        # freed (its full KV stays), swa_ref_count locks the trailing window and swa_uuid marks
-        # the node a window lock stops at.
-        self.swa_tombstone = False
+        # The SWA cache's second currency is the window rows behind value, one tier per sliding
+        # window, longest first: swa_level counts the tiers still live (0 is a tombstone, whose
+        # full KV stays), swa_ref_count locks the first tier over the trailing window and
+        # swa_uuid marks the node a window lock stops at; swa_inner_ref_count and swa_inner_uuid
+        # are the same for the tiers past the first, locked over their own shorter window. The
+        # other caches never read them.
+        self.swa_level = 1
         self.swa_ref_count = 0
         self.swa_uuid: int | None = None
+        self.swa_inner_ref_count = 0
+        self.swa_inner_uuid: int | None = None
         self.key = EMPTY_IDS
         self.value = EMPTY_IDS
 
@@ -54,6 +59,10 @@ class RadixTreeNode:
         assert len(key) == len(value)
         self.key = key
         self.value = value
+
+    @property
+    def swa_tombstone(self) -> bool:
+        return self.swa_level == 0
 
     def set_parent(self, parent: RadixTreeNode) -> None:
         self._parent = parent
@@ -88,12 +97,15 @@ class RadixTreeNode:
         new_node.set_key_value(self.key[:pos], self.value[:pos])
         new_node.set_parent(parent)
         new_node.ref_count = self.ref_count
-        # Both halves keep the tombstone and the window lock; the lock boundary moves to the
+        # Both halves keep the level and the window locks; the lock boundaries move to the
         # root-side half, which an unlock walking up reaches last.
-        new_node.swa_tombstone = self.swa_tombstone
+        new_node.swa_level = self.swa_level
         new_node.swa_ref_count = self.swa_ref_count
         new_node.swa_uuid = self.swa_uuid
         self.swa_uuid = None
+        new_node.swa_inner_ref_count = self.swa_inner_ref_count
+        new_node.swa_inner_uuid = self.swa_inner_uuid
+        self.swa_inner_uuid = None
         self.set_key_value(self.key[pos:], self.value[pos:])
         self.set_parent(new_node)
         return new_node

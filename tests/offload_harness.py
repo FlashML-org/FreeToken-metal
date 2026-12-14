@@ -249,10 +249,12 @@ def build_cache(
     cache_policy: MoeCachePolicy = "lru",
     deferred_store_spares: int | None = None,
     ssd_keepalive_us: int = 0,
+    layer_order: tuple[int, ...] = (),
 ) -> tuple[OffloadMoeCache, ExpertSource]:
     """The cache over a new checkpoint of spec written to directory, and its source; is_packed:
     read from a pack of it, with pair codes when with_pair_codes; deferred_store_spares: every
-    pool's (None: the cache's default)."""
+    pool's (None: the cache's default); layer_order: the MoE layer of each MoE call of a
+    forward (empty: each once, in order)."""
     write_checkpoint(directory, spec)
     state, expert_bytes = read_state(directory, spec)
     source = ExpertSource(str(directory), checkpoint_rules(spec), state, expert_bytes)
@@ -273,6 +275,7 @@ def build_cache(
         counts=None,
         prefill_overlap=prefill_overlap,
         buffer_placement=buffer_placement,
+        layer_order=layer_order,
     )
     cache = OffloadMoeCache(
         slot_layout=slot_layout,

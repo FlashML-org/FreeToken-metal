@@ -27,7 +27,10 @@ Below the slots, a victim cache in pageable host memory outside the GPU budget
 (victim_cache_bytes, 0: none; FreeToken has none) keeps the experts that leave their slots,
 purgeable under memory pressure: a later miss, or an overlap prefill's absent expert, is copied
 from it instead of read from the checkpoint. Only where a slot's bytes come from changes; the
-lookups and slot_of never see it.
+lookups and slot_of never see it. A forward that runs a layer more than once (a looped model)
+follows the slot layout's layer_order, as FreeToken's: the visits of a layer share its slots, a
+call is a step of the forward (prefill_step), which names its prefill buffer and the layer read
+ahead next, and a copy-miss prefill's steps start at calls.
 """
 
 from __future__ import annotations
@@ -254,7 +257,12 @@ class OffloadMoeCache:
             lrfu_half_life=LRFU_HALF_LIFE if cache_policy == "lrfu" else 0.0,
             ssd_keepalive_us=ssd_keepalive_us,
         )
-        # The forward being built (prepare): its mode and real rows, the layers that start a
+        # The MoE layer of each MoE call of one forward, whose first runs once: its call
+        # starts a forward's count of calls.
+        self.layer_order = slot_layout.layer_order
+        assert self.layer_order.count(self.layer_order[0]) == 1, self.layer_order
+        self.num_calls = 0
+        # The forward being built (prepare): its mode and real rows, the calls that start a
         # new step, the last step (from 1) and moe_step int32 [2] = (real rows, step), the
         # lookups' input.
         self.mode: MoeForwardMode = "decode"
@@ -262,20 +270,22 @@ class OffloadMoeCache:
         self.step_starts: list[int] = []
         self.step = 0
         self.moe_step = mx.zeros((2,), dtype=mx.int32)
-        # An overlap prefill's expert byte offsets of each prefetched layer, the MoE output of
-        # the layer before, which must land before the next layer is read into its buffer, and
-        # each layer's routed rate float64 [num_layers, num_experts], its read-ahead order.
+        # An overlap prefill's expert byte offsets of each prefetched call's layer (by
+        # prefill step), the MoE output of the call before, which must land before the next
+        # layer is read into its buffer, and each layer's routed rate float64 [num_layers,
+        # num_experts], its read-ahead order.
         self.prefill_expert_bytes: dict[int, dict[str, mx.array]] = {}
         self.prefill_previous_output: mx.array | None = None
         self.prefill_routed_rate = np.zeros((num_layers, num_experts))
-        # The overlap prefill's tokens, each prefetched layer's slot map and the layers whose
-        # routing splits their MoE (resident_first).
+        # The overlap prefill's tokens, each prefetched call's slot map (by prefill step) and
+        # the layers whose routing splits their MoE (resident_first), with their expert bytes
+        # ahead of their reads.
         self.prefill_tokens = 0
         self.resident_first_tokens = int(
             read_env("MOE_RESIDENT_FIRST_TOKENS") or RESIDENT_FIRST_TOKENS
         )
         self.prefill_slot_maps: dict[int, np.ndarray] = {}
-        self.prefill_resident_first: dict[int, ResidentFirst] = {}
+        self.prefill_resident_first: dict[int, tuple[ResidentFirst, dict[str, mx.array]]] = {}
         # Each layer's router, predicting its routing from an input (set_routers); none: the
         # read-ahead goes by routed rate alone.
         self.routers: dict[int, Callable[[mx.array], mx.array]] = {}
@@ -341,11 +351,22 @@ class OffloadMoeCache:
         self.step += 1
         self.moe_step = mx.array([self.num_rows, self.step], dtype=mx.int32)
 
+    def next_call(self, layer_id: int) -> int:
+        """Count a MoE call of layer_id: its index in layer_order, the forward's first call 0."""
+        if layer_id == self.layer_order[0]:
+            self.num_calls = 0
+        call = self.num_calls
+        assert call < len(self.layer_order) and self.layer_order[call] == layer_id, (
+            f"MoE layer {layer_id} ran out of its order at call {call}"
+        )
+        self.num_calls += 1
+        return call
+
     def lookup_slots(self, layer_id: int, topk_ids: mx.array, hidden_states: mx.array) -> mx.array:
         """The pool slot int32 [T, top_k] of each routed pair topk_ids of a decode or copy-miss
-        layer whose input is hidden_states. A layer that starts a new step evaluates the layers
+        layer whose input is hidden_states. A call that starts a new step evaluates the calls
         before first, ending their step with their command buffer."""
-        if layer_id in self.step_starts:
+        if self.next_call(layer_id) in self.step_starts:
             mx.eval(hidden_states)
             self.advance_step()
             self.arm()
@@ -360,6 +381,7 @@ class OffloadMoeCache:
         """A decode layer's lookup of its routed pairs topk_ids int32 [T, top_k] that posts the
         absent experts and returns, for the waiters to resolve their pairs."""
         assert self.mode == "decode", f"a {self.mode} forward looks its experts up"
+        self.next_call(layer_id)
         outputs = moe_lookup_issue(
             topk_ids,
             self.moe_step,
@@ -394,43 +416,68 @@ class OffloadMoeCache:
         from the layer before's MoE input during an overlap prefill."""
         self.routers = routers
 
+    def prefill_step(self, layer_id: int) -> int:
+        """Start an overlap prefill MoE call of layer_id and return its step in the forward,
+        its index in layer_order (FreeToken prefill_step); the forward's first call begins the
+        prefill."""
+        step = self.next_call(layer_id)
+        if step == 0:
+            self.begin_prefill_forward()
+        return step
+
+    def next_prefill_layer(self, step: int) -> int | None:
+        """The MoE layer of the call after step, None after the forward's last."""
+        return self.layer_order[step + 1] if step + 1 < len(self.layer_order) else None
+
     def begin_prefill_forward(self) -> None:
-        """Layer 0 of an overlap prefill: wait for the GPU (the forward before may still read
-        the prefill buffers' slots), take the buffers back and start reading layer 0."""
+        """The first call of an overlap prefill: wait for the GPU (the forward before may still
+        read the prefill buffers' slots), take the buffers back and start reading its layer."""
         mx.synchronize()
         self.begin_prefill()
         self.prefill_previous_output = None
         self.prefill_slot_maps = {}
         self.prefill_resident_first = {}
-        self.prefill_expert_bytes = {0: self.prefetch_prefill_layer(0)}
+        first = self.layer_order[0]
+        self.prefill_expert_bytes = {0: self.prefetch_prefill_layer(first, step=0)}
 
-    def predict_prefill_routing(self, layer_id: int, hidden_states: mx.array) -> mx.array | None:
-        """The next layer's routing as its router predicts it from this overlap prefill layer's
-        MoE input hidden_states (lazy), or None without a router or a next layer."""
-        router = self.routers.get(layer_id + 1)
+    def predict_prefill_routing(
+        self, layer_id: int, hidden_states: mx.array, step: int | None = None
+    ) -> mx.array | None:
+        """The next call's routing as its layer's router predicts it from this overlap prefill
+        layer's MoE input hidden_states (lazy), or None without a router or a next call. step:
+        the call's prefill_step, the layer id by default."""
+        next_layer = self.next_prefill_layer(layer_id if step is None else step)
+        router = None if next_layer is None else self.routers.get(next_layer)
         return None if router is None else router(hidden_states)
 
     def route_prefill_layer(
-        self, layer_id: int, topk_ids: mx.array, predicted: mx.array | None = None
+        self,
+        layer_id: int,
+        topk_ids: mx.array,
+        predicted: mx.array | None = None,
+        step: int | None = None,
     ) -> None:
         """An overlap prefill layer's routing topk_ids int32 [T, top_k], once its router ran:
         drop the reads of its unrouted experts not yet begun and start its routed ones not read
-        ahead, then start reading the next layer (predicted: its routing as predicted) into the
-        prefill buffer of the layer before, whose MoE output has landed (a layer's routing
-        depends on it, so the wait is free)."""
+        ahead, then start reading the next call's layer (predicted: its routing as predicted)
+        into the prefill buffer of the call before, whose MoE output has landed (a layer's
+        routing depends on it, so the wait is free). step: the call's prefill_step, the layer
+        id by default."""
+        step = layer_id if step is None else step
         ids = np.array(topk_ids)
         routed = np.unique(ids)
-        self.service.route_prefill_layer(layer_id, routed.tolist())
-        resident = routed[self.prefill_slot_maps.pop(layer_id)[routed] >= 0]
+        self.service.route_prefill_layer(layer_id, routed.tolist(), step % 2)
+        resident = routed[self.prefill_slot_maps.pop(step)[routed] >= 0]
         if self.prefill_tokens < self.resident_first_tokens and 0 < resident.size < routed.size:
             order = np.concatenate([resident, np.setdiff1d(np.arange(self.num_experts), resident)])
             num_rows = int(np.isin(ids, resident).sum())
-            self.prefill_resident_first[layer_id] = ResidentFirst(order, resident.size, num_rows)
+            first = ResidentFirst(order, resident.size, num_rows)
+            self.prefill_resident_first[layer_id] = (first, self.prefill_expert_bytes[step])
         rate = self.prefill_routed_rate[layer_id]
         rate *= PREFILL_ROUTED_DECAY
         rate[routed] += 1 - PREFILL_ROUTED_DECAY
-        next_layer = layer_id + 1
-        if next_layer < self.num_layers and next_layer not in self.prefill_expert_bytes:
+        next_layer = self.next_prefill_layer(step)
+        if next_layer is not None and step + 1 not in self.prefill_expert_bytes:
             if self.prefill_previous_output is not None:
                 mx.eval(self.prefill_previous_output)
             counts = (
@@ -438,26 +485,29 @@ class OffloadMoeCache:
                 if predicted is None
                 else np.bincount(np.array(predicted).ravel(), minlength=self.num_experts)
             )
-            self.prefill_expert_bytes[next_layer] = self.prefetch_prefill_layer(next_layer, counts)
+            self.prefill_expert_bytes[step + 1] = self.prefetch_prefill_layer(
+                next_layer, counts, step + 1
+            )
 
-    def end_prefill_layer(self, layer_id: int, output: mx.array) -> None:
-        """An overlap prefill layer's MoE output, submitted: the next layer's routing reads the
-        layer after it into this layer's prefill buffer once it lands (the last layer's is not
+    def end_prefill_layer(self, layer_id: int, output: mx.array, step: int | None = None) -> None:
+        """An overlap prefill layer's MoE output, submitted: the next call's routing reads the
+        layer after it into this call's prefill buffer once it lands (the last call's is not
         kept)."""
-        self.prefill_previous_output = output if layer_id + 1 < self.num_layers else None
+        step = layer_id if step is None else step
+        self.prefill_previous_output = None if self.next_prefill_layer(step) is None else output
 
     def resident_first(self, layer_id: int) -> tuple[ResidentFirst, dict[str, mx.array]] | None:
         """After route_prefill_layer: how an overlap prefill layer splits its MoE to compute its
         experts in slots first, with its expert_bytes ahead of its reads, or None."""
-        first = self.prefill_resident_first.pop(layer_id, None)
-        return None if first is None else (first, self.prefill_expert_bytes[layer_id])
+        return self.prefill_resident_first.pop(layer_id, None)
 
-    def expert_bytes(self, layer_id: int) -> dict[str, mx.array]:
+    def expert_bytes(self, layer_id: int, step: int | None = None) -> dict[str, mx.array]:
         """An overlap prefill layer's experts per projection, once its routed experts are in its
         prefill buffer: int64 [num_experts, banks], each expert's byte offsets into the
         projection's banks (weight, then any scales and biases)."""
-        self.wait_prefill_layer(layer_id)
-        return self.prefill_expert_bytes.pop(layer_id)
+        step = layer_id if step is None else step
+        self.wait_prefill_layer(layer_id, step)
+        return self.prefill_expert_bytes.pop(step)
 
     def fill_initial(self) -> None:
         """Fill every pool with its layers' most routed experts (the lowest-numbered without a
@@ -473,12 +523,14 @@ class OffloadMoeCache:
         self.service.begin_prefill()
 
     def prefetch_prefill_layer(
-        self, layer_id: int, predicted: np.ndarray | None = None
+        self, layer_id: int, predicted: np.ndarray | None = None, step: int | None = None
     ) -> dict[str, mx.array]:
-        """Start reading the layer's absent experts into its prefill buffer: with predicted (how
-        often its predicted routing names each expert, int64 [num_experts]) the predicted ones,
-        the most often named first, else all, the most often routed first; returns each expert's
-        byte offsets per projection (expert_bytes), in bank order."""
+        """Start reading the layer's absent experts into the prefill buffer of step (its call's
+        prefill_step, the layer id by default; buffer step % 2): with predicted (how often its
+        predicted routing names each expert, int64 [num_experts]) the predicted ones, the most
+        often named first, else all, the most often routed first; returns each expert's byte
+        offsets per projection (expert_bytes), in bank order."""
+        step = layer_id if step is None else step
         rate = self.prefill_routed_rate[layer_id]
         if predicted is None:
             order, reads_ahead = np.argsort(-rate, kind="stable"), -1
@@ -488,12 +540,12 @@ class OffloadMoeCache:
             order = np.lexsort((-rate, -predicted))
             reads_ahead = max(PREFILL_READS_AHEAD, int(np.count_nonzero(predicted)))
         slot_map = np.array(
-            self.service.prefetch_prefill_layer(layer_id, order.tolist(), reads_ahead),
+            self.service.prefetch_prefill_layer(layer_id, order.tolist(), reads_ahead, step % 2),
             dtype=np.int64,
         )
-        self.prefill_slot_maps[layer_id] = slot_map
+        self.prefill_slot_maps[step] = slot_map
         offsets, rows = self.destinations[layer_id, :, 0], self.destinations[layer_id, :, 1]
-        buffer = (layer_id % 2) * self.buffer_bytes
+        buffer = (step % 2) * self.buffer_bytes
         slots = slot_map[:, None]
         # A resident expert's slot, else -1 - its row in the buffer.
         expert_bytes = np.where(slots >= 0, offsets + slots * rows, buffer + (-1 - slots) * rows)
@@ -502,8 +554,8 @@ class OffloadMoeCache:
             for projection, columns in self.projection_banks.items()
         }
 
-    def wait_prefill_layer(self, layer_id: int) -> None:
-        self.service.wait_prefill_layer(layer_id)
+    def wait_prefill_layer(self, layer_id: int, step: int | None = None) -> None:
+        self.service.wait_prefill_layer(layer_id, (layer_id if step is None else step) % 2)
 
     def graph_externals(self) -> list[mx.array]:
         """The banks and slot_of, which a graph binds in place and the CPU writes, and any pair

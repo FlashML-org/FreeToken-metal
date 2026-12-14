@@ -1,10 +1,13 @@
 """Routine correctness check: AIME25 #0 with the checkpoint's recommended sampling.
 
-Passes when every seed closes </think> and answers 70. Token-level agreement with other
-engines is not the bar; the bar is that the model still solves the problem.
+Passes when every seed finishes its thinking (closes </think>, or writes content past its
+family's thinking segments) and answers 70. Token-level agreement with other engines is not the
+bar; the bar is that the model still solves the problem.
 
     uv run python tools/aime0_check.py /path/to/Qwen3.6-35B-A3B-MLX \
-        [--seeds 1,2] [--max-tokens 32768]
+        [--seeds 1,2] [--max-tokens 32768] [--moe-cache-rate 0.5]
+
+--moe-cache-rate serves the routed experts from an offload cache of that share of them.
 """
 
 from __future__ import annotations
@@ -21,17 +24,23 @@ from ftmetal.core import SamplingParams
 from ftmetal.engine.config import EngineConfig
 from ftmetal.message.tokenizer import TokenizeMsg
 from ftmetal.scheduler.scheduler import Scheduler
+from ftmetal.server.args import infer_reasoning_parser
+from ftmetal.server.reasoning_parser import ReasoningParser
 from ftmetal.tokenizer import TokenizeManager, load_eos_token_ids, load_sampling_defaults
 
 PROBLEM = "Find the sum of all integer bases $b>9$ for which $17_b$ is a divisor of $97_b.$"
 ANSWER = "70"
 
 
-def final_answer(text: str) -> str | None:
-    """Last \\boxed{} after </think>, else the last integer of the final answer."""
-    if "</think>" not in text:
+def final_answer(text: str, reasoning_parser: str | None) -> str | None:
+    """Last \\boxed{} of the final answer, else its last integer; the final answer is the text
+    after </think>, or what the family's reasoning parser leaves as content."""
+    if "</think>" in text:
+        final = text.split("</think>")[-1]
+    elif reasoning_parser is not None:
+        final = ReasoningParser(reasoning_parser).parse_non_stream(text)[1]
+    else:
         return None
-    final = text.split("</think>")[-1]
     boxed = re.findall(r"\\boxed\{([^}]*)\}", final)
     if boxed:
         return re.sub(r"[^0-9]", "", boxed[-1])
@@ -44,9 +53,11 @@ def main() -> int:
     parser.add_argument("model_path")
     parser.add_argument("--seeds", default="1,2")
     parser.add_argument("--max-tokens", type=int, default=32768)
+    parser.add_argument("--moe-cache-rate", type=float, default=None)
     args = parser.parse_args()
     seeds = [int(s) for s in args.seeds.split(",")]
     path = Path(args.model_path)
+    reasoning_parser = infer_reasoning_parser(str(path))
 
     tokenize_manager = TokenizeManager(str(path))
     prompt = tokenize_manager.tokenize(
@@ -69,6 +80,8 @@ def main() -> int:
         model_path=str(path),
         max_running_req=len(seeds),
         max_seq_len_override=len(prompt.input_ids) + args.max_tokens + 64,
+        moe_strategy="auto" if args.moe_cache_rate is None else "offload",
+        moe_cache_rate=args.moe_cache_rate,
     )
     sched = Scheduler(config, load_eos_token_ids(str(path), tokenize_manager.tokenizer))
     for uid, _ in enumerate(seeds):
@@ -88,9 +101,8 @@ def main() -> int:
 
     ok = True
     for uid, seed in enumerate(seeds):
-        answer = final_answer(
-            tokenize_manager.tokenizer.decode(tokens[uid], skip_special_tokens=False)
-        )
+        text = tokenize_manager.tokenizer.decode(tokens[uid], skip_special_tokens=False)
+        answer = final_answer(text, reasoning_parser)
         passed = answer == ANSWER
         ok &= passed
         print(

@@ -24,6 +24,7 @@ from ftmetal.attention.metadata import AttnType, BaseAttnMetadata
 from ftmetal.kvcache.hybrid_radix_cache import HybridCacheHandle
 from ftmetal.kvcache.radix_cache import RadixCacheHandle
 from ftmetal.kvcache.swa_radix_cache import SWACacheHandle
+from ftmetal.kvcache.window_spans import Spans
 from ftmetal.mm.item import MMGatherRow, MMItem
 
 # A locked prefix-cache match, of the cache type's own handle.
@@ -111,6 +112,8 @@ class Req:
     reuse_len: int | None = None
     # SWA: tokens below this have had their window slots freed (slid out of the window).
     swa_evicted_seqlen: int = 0
+    # The token spans whose window state rows are the request's own (not the prefix cache's).
+    state_live: Spans = ()
     aborted: bool = False
     # The prompt's images in prompt order, and the tokenizer's precomputed int32
     # [3, prompt_len] mrope positions and decode delta.

@@ -16,6 +16,7 @@ from ftmetal.attention.base import AttnType, BaseAttnBackend
 from ftmetal.kvcache.base import BaseKVCachePool, BasePool
 from ftmetal.kvcache.linear_state_pool import LinearStatePool
 from ftmetal.kvcache.swa_pool import SWAKVCache
+from ftmetal.kvcache.window_state_pool import WindowStatePool
 from ftmetal.moe.offload_cache import OffloadMoeCache
 
 
@@ -37,6 +38,12 @@ class Context:
     def swa_pool(self) -> SWAKVCache | None:
         pool = self.pools.get(AttnType.SWA)
         assert pool is None or isinstance(pool, SWAKVCache)
+        return pool
+
+    @property
+    def window_state_pool(self) -> WindowStatePool | None:
+        pool = self.pools.get(AttnType.WINDOW_STATE)
+        assert pool is None or isinstance(pool, WindowStatePool)
         return pool
 
     @property

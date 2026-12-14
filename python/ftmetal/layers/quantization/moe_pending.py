@@ -50,9 +50,9 @@ class PendingOutputs(NamedTuple):
 
 
 def supports_pending(method: AffineMoEMethod, x: mx.array, topk_weights: mx.array) -> bool:
-    """Whether apply_pending runs this forward: one gate_up projection and down, both affine in
-    the kernels' bits and group sizes, at shapes they take, the routing weights in x's dtype, the
-    banks'."""
+    """Whether apply_pending runs this forward: one gate_up projection of halves and down, both
+    affine in the kernels' bits and group sizes, at shapes they take, the routing weights in x's
+    dtype, the banks'."""
     cfg = method.cfg
     return (
         list(method.projections) == ["gate_up_proj", "down_proj"]
@@ -62,6 +62,8 @@ def supports_pending(method: AffineMoEMethod, x: mx.array, topk_weights: mx.arra
             and scheme.group_size in GROUP_SIZES
             for _, _, scheme in method.projections.values()
         )
+        and cfg.activation != "softcap_silu"
+        and not cfg.schemes.is_gate_up_interleaved
         and cfg.top_k <= MAX_TOP_K
         and cfg.hidden % ROWS_PER_THREADGROUP == 0
         and cfg.intermediate % ACT_ROWS_PER_SIMDGROUP == 0
@@ -89,6 +91,8 @@ def apply_pending(
     gate_up_scheme = method.projections["gate_up_proj"][2]
     down_scheme = method.projections["down_proj"][2]
     assert isinstance(gate_up_scheme, AffineScheme) and isinstance(down_scheme, AffineScheme)
+    activation = method.cfg.activation
+    assert activation != "softcap_silu", "the pending kernels gate by silu or gelu_tanh"
     h = mx.expand_dims(x, (-2, -3))
     gate_up_weight = banks["gate_up_proj.weight"]
     gate_up_scales = expert_scales("gate_up_proj")
@@ -141,7 +145,7 @@ def apply_pending(
         num_experts=method.cfg.num_experts,
         group_size=gate_up_scheme.group_size,
         bits=gate_up_scheme.bits,
-        activation=method.cfg.activation,
+        activation=activation,
     )
     out = affine_down_combine(
         act,

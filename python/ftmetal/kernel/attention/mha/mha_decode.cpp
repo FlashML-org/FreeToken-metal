@@ -40,6 +40,7 @@ mx::array flash_decode(
     int num_simdgroups,
     float scale,
     const std::optional<mx::array>& sinks,
+    const std::optional<mx::array>& rel_bias,
     mx::StreamOrDevice s) {
   if (q.ndim() != 3 || k_cache.ndim() != 3 || v_cache.ndim() != 3 || page_table.ndim() != 2 ||
       seq_lens.ndim() != 1) {
@@ -81,9 +82,20 @@ mx::array flash_decode(
   if (partition_tokens < 1 || min_partition_tokens < 1 || max_partitions < 1) {
     throw std::invalid_argument("ftmetal mha_decode: partition rule values must be >= 1");
   }
-  if (sinks &&
-      (sinks->ndim() != 1 || sinks->shape(0) != num_heads || sinks->dtype() != q.dtype())) {
-    throw std::invalid_argument("ftmetal mha_decode: sinks must be [Hq] in q's dtype");
+  int sinks_mode = 0;
+  if (sinks) {
+    bool per_head = sinks->ndim() == 1 && sinks->shape(0) == num_heads;
+    bool per_request =
+        sinks->ndim() == 2 && sinks->shape(0) == batch && sinks->shape(1) == num_heads;
+    if (!(per_head || per_request) || sinks->dtype() != q.dtype()) {
+      throw std::invalid_argument("ftmetal mha_decode: sinks must be [Hq] or [B, Hq] in q's dtype");
+    }
+    sinks_mode = per_head ? 1 : 2;
+  }
+  if (rel_bias &&
+      (rel_bias->ndim() != 3 || rel_bias->shape(0) != batch || rel_bias->shape(1) != num_heads ||
+       rel_bias->shape(2) < 1 || rel_bias->dtype() != mx::float32)) {
+    throw std::invalid_argument("ftmetal mha_decode: rel_bias must be [B, Hq, extent] fp32");
   }
   auto stream = mx::to_stream(s);
   FlashDecodeConfig config{
@@ -96,10 +108,14 @@ mx::array flash_decode(
       num_head_groups,
       num_simdgroups,
       scale,
-      sinks.has_value()};
+      sinks_mode,
+      rel_bias.has_value()};
   auto inputs = paged_attention_inputs(q, k_cache, v_cache, page_table, seq_lens, stream);
   if (sinks) {
     inputs.push_back(mx::contiguous(*sinks, false, stream));
+  }
+  if (rel_bias) {
+    inputs.push_back(mx::contiguous(*rel_bias, false, stream));
   }
   return mx::array(
       q.shape(), q.dtype(), std::make_shared<FlashDecode>(stream, config), std::move(inputs));
@@ -113,7 +129,8 @@ bool FlashDecode::is_equivalent(const mx::Primitive& other) const {
       o->config_.num_partitions == config_.num_partitions && o->config_.rule == config_.rule &&
       o->config_.num_head_groups == config_.num_head_groups &&
       o->config_.num_simdgroups == config_.num_simdgroups && o->config_.scale == config_.scale &&
-      o->config_.has_sinks == config_.has_sinks;
+      o->config_.sinks_mode == config_.sinks_mode &&
+      o->config_.has_rel_bias == config_.has_rel_bias;
 }
 
 void FlashDecode::eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) {
@@ -140,7 +157,8 @@ void FlashDecode::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx:
       std::to_string(c.num_head_groups) + "_" + std::to_string(c.num_simdgroups) + "_" +
       std::to_string(c.rule.partition_tokens) + "_" + std::to_string(c.rule.min_partition_tokens) +
       "_" + std::to_string(c.rule.max_partitions) + "_" + std::to_string(c.rule.min_threadgroups) +
-      (c.has_sinks ? "_sinks" : "");
+      (c.sinks_mode > 0 ? "_sinks" + std::to_string(c.sinks_mode) : "") +
+      (c.has_rel_bias ? "_relbias" : "");
 
   auto s = stream();
   auto& d = mx::metal::device(s.device);
@@ -159,7 +177,8 @@ void FlashDecode::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx:
     replace_all(source, "{{MIN_PARTITION_TOKENS}}", std::to_string(c.rule.min_partition_tokens));
     replace_all(source, "{{MAX_PARTITIONS}}", std::to_string(c.rule.max_partitions));
     replace_all(source, "{{MIN_THREADGROUPS}}", std::to_string(c.rule.min_threadgroups));
-    replace_all(source, "{{SINKS}}", c.has_sinks ? "1" : "0");
+    replace_all(source, "{{SINKS}}", std::to_string(c.sinks_mode));
+    replace_all(source, "{{REL_BIAS}}", c.has_rel_bias ? "1" : "0");
     return source;
   });
 
@@ -177,6 +196,12 @@ void FlashDecode::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx:
   encoder.set_output_array(part_ml, 6);
   encoder.set_bytes(max_pages, 7);
   encoder.set_bytes(scale_log2e, 8);
+  if (c.has_rel_bias) {
+    const auto& rel_bias = inputs[c.sinks_mode > 0 ? 6 : 5];
+    int rel_extent = rel_bias.shape(2);
+    encoder.set_input_array(rel_bias, 9);
+    encoder.set_bytes(rel_extent, 10);
+  }
   encoder.dispatch_threadgroups(
       MTL::Size(c.num_partitions, c.num_kv_heads * c.num_head_groups, batch),
       MTL::Size(SIMD_WIDTH * c.num_simdgroups, 1, 1));
@@ -187,7 +212,7 @@ void FlashDecode::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx:
   encoder.set_input_array(inputs[4], 2);
   encoder.set_output_array(out, 3);
   encoder.set_bytes(c.num_partitions, 4);
-  if (c.has_sinks) {
+  if (c.sinks_mode > 0) {
     encoder.set_input_array(inputs[5], 5);
   }
   encoder.dispatch_threadgroups(

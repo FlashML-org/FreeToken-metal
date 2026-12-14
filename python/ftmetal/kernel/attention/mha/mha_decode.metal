@@ -13,7 +13,9 @@
 // sum) in the log2 domain.
 // mha_decode_merge, grid (32 * G, HKV, B): one simdgroup per (request, query head) merges
 // the request's partials by log-sum-exp. With SINKS each query head's learned logit (buffer 5,
-// [HKV * G], unscaled) joins the softmax's denominator only.
+// [HKV * G], or [B, HKV * G] with SINKS == 2, unscaled) joins the softmax's denominator only.
+// With REL_BIAS a key at distance d = seq_len - 1 - t from the query adds the query head's
+// bias[d] to its logit, unscaled, for d below the table's extent.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -29,6 +31,7 @@ using namespace metal;
 #define MAX_PARTITIONS {{MAX_PARTITIONS}}
 #define MIN_THREADGROUPS {{MIN_THREADGROUPS}}
 #define SINKS {{SINKS}}
+#define REL_BIAS {{REL_BIAS}}
 #define LPD (D / 32)
 #define VW (LPD % 4 == 0 ? 4 : 2)
 #define NV (LPD / VW)
@@ -54,7 +57,14 @@ inline uint request_partitions(uint seq_len, uint batch_size, uint grid_partitio
 
 // Buffers: 0 q [B, HKV * G, D], 1 k_cache / 2 v_cache [num_pages * BS, HKV, D],
 // 3 page_table [B, max_pages] int32, 4 seq_lens [B] int32, 5 part_acc [B, HKV, P, G, D]
-// fp32, 6 part_ml [B, HKV, P, G, 2] fp32, 7 max_pages, 8 scale * log2(e).
+// fp32, 6 part_ml [B, HKV, P, G, 2] fp32, 7 max_pages, 8 scale * log2(e), and with REL_BIAS
+// 9 rel_bias [B, HKV * G, extent] fp32, 10 extent.
+#if REL_BIAS
+#define REL_BIAS_ARGS \
+  device const float* rel_bias [[buffer(9)]], constant const int& rel_extent [[buffer(10)]],
+#else
+#define REL_BIAS_ARGS
+#endif
 [[kernel, max_total_threads_per_threadgroup(NSG * 32)]] void mha_decode_partials(
     device const T* q [[buffer(0)]],
     device const T* k_cache [[buffer(1)]],
@@ -65,6 +75,7 @@ inline uint request_partitions(uint seq_len, uint batch_size, uint grid_partitio
     device float* part_ml [[buffer(6)]],
     constant const int& max_pages [[buffer(7)]],
     constant const float& scale_log2e [[buffer(8)]],
+    REL_BIAS_ARGS
     uint3 tgpig [[threadgroup_position_in_grid]],
     uint3 tptg [[threadgroups_per_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -125,6 +136,13 @@ inline uint request_partitions(uint seq_len, uint batch_size, uint grid_partitio
       for (int j = 0; j < VW; ++j) partial += dot[j];
       w[g] = simd_sum(partial) * scale_log2e;
     }
+#if REL_BIAS
+    const uint distance = seq_len - 1 - t;
+    if (distance < (uint)rel_extent) {
+      const size_t bias_row = (((size_t)b * HKV + kv_head) * G + head0) * rel_extent + distance;
+      for (int g = 0; g < GH; ++g) w[g] += rel_bias[bias_row + (size_t)g * rel_extent] * M_LOG2E_F;
+    }
+#endif
     const device InVec* v_vec = (const device InVec*)(v_cache + base);
     for (int d = 0; d < NV; ++d) kv[d] = FloatVec(v_vec[d]);
     for (int g = 0; g < GH; ++g) {
@@ -219,7 +237,11 @@ inline uint request_partitions(uint seq_len, uint batch_size, uint grid_partitio
   for (uint p = 0; p < num_partitions; ++p)
     m_max = max(m_max, part_ml[((head_row * grid_partitions + p) * G + g) * 2]);
 #if SINKS
+#if SINKS == 2
+  const float sink = static_cast<float>(sinks[head_row * G + g]) * M_LOG2E_F;
+#else
   const float sink = static_cast<float>(sinks[kv_head * G + g]) * M_LOG2E_F;
+#endif
   m_max = max(m_max, sink);
 #endif
   float l_sum = 0.0f;

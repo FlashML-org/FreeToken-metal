@@ -1009,6 +1009,18 @@ void ExpertService::reset_scores() {
   lru_.reset_scores();
 }
 
+int ExpertService::prefill_buffer_id(int layer_id, int buffer_id, const char* what) const {
+  if (buffer_id < 0) {
+    return layer_id % 2;
+  }
+  if (buffer_id > 1) {
+    throw std::out_of_range(
+        std::string("ExpertService.") + what + ": prefill buffer " + std::to_string(buffer_id) +
+        " is neither 0 nor 1");
+  }
+  return buffer_id;
+}
+
 void ExpertService::begin_prefill() {
   std::lock_guard<std::mutex> lock(call_mutex_);
   check_healthy();
@@ -1074,10 +1086,12 @@ void ExpertService::begin_prefill() {
 std::vector<int32_t> ExpertService::prefetch_prefill_layer(
     int layer_id,
     const std::vector<int32_t>& order,
-    int reads_ahead) {
+    int reads_ahead,
+    int buffer_id) {
   std::lock_guard<std::mutex> lock(call_mutex_);
   check_healthy();
   check_layer(layer_id, "prefetch_prefill_layer");
+  buffer_id = prefill_buffer_id(layer_id, buffer_id, "prefetch_prefill_layer");
   if (!order.empty()) {
     std::vector<uint8_t> seen(num_experts_, 0);
     for (int32_t expert : order) {
@@ -1092,13 +1106,14 @@ std::vector<int32_t> ExpertService::prefetch_prefill_layer(
           "ExpertService.prefetch_prefill_layer: the order must name every expert once");
     }
   }
-  PrefillBuffer& buffer = buffers_[layer_id % 2];
-  if (buffer.layer_id == layer_id) {
+  PrefillBuffer& buffer = buffers_[buffer_id];
+  // Not once waited: a forward that runs the layer again reads it again.
+  if (buffer.layer_id == layer_id && !buffer.is_waited) {
     return buffer.slot_map;
   }
   if (!buffer.is_waited) {
     throw std::logic_error(
-        "ExpertService.prefetch_prefill_layer: prefill buffer " + std::to_string(layer_id % 2) +
+        "ExpertService.prefetch_prefill_layer: prefill buffer " + std::to_string(buffer_id) +
         " still reads layer " + std::to_string(buffer.layer_id) + ", which was never waited");
   }
   SlotAssignment assignment = lru_.prefill_slot_map(layer_id);
@@ -1124,12 +1139,12 @@ std::vector<int32_t> ExpertService::prefetch_prefill_layer(
         const auto& [entry, row] = hits[j];
         copies.push_back({.entry = victims_->data(entry), .index = row, .expert = hit_experts[j]});
       }
-      submit(*buffer.batch, layer_id, reads, layer_id % 2, std::move(copies));
+      submit(*buffer.batch, layer_id, reads, buffer_id, std::move(copies));
       return buffer.slot_map;
     }
     // In order: every absent expert has its row; the first reads_ahead are queued.
     ReadBatch& batch = *buffer.batch;
-    begin_batch(batch, layer_id, assignment.loads, layer_id % 2);
+    begin_batch(batch, layer_id, assignment.loads, buffer_id);
     batch.experts_read = static_cast<int64_t>(reads.size());
     fill_rows(batch);
     size_t head =
@@ -1149,11 +1164,14 @@ std::vector<int32_t> ExpertService::prefetch_prefill_layer(
   return buffer.slot_map;
 }
 
-int64_t ExpertService::route_prefill_layer(int layer_id, const std::vector<int32_t>& routed) {
+int64_t ExpertService::route_prefill_layer(
+    int layer_id,
+    const std::vector<int32_t>& routed,
+    int buffer_id) {
   std::lock_guard<std::mutex> lock(call_mutex_);
   check_healthy();
   check_layer(layer_id, "route_prefill_layer");
-  PrefillBuffer& buffer = buffers_[layer_id % 2];
+  PrefillBuffer& buffer = buffers_[prefill_buffer_id(layer_id, buffer_id, "route_prefill_layer")];
   if (buffer.layer_id != layer_id || buffer.is_waited) {
     throw std::logic_error(
         "ExpertService.route_prefill_layer: layer " + std::to_string(layer_id) +
@@ -1213,11 +1231,11 @@ int64_t ExpertService::route_prefill_layer(int layer_id, const std::vector<int32
   return num_dropped;
 }
 
-void ExpertService::wait_prefill_layer(int layer_id) {
+void ExpertService::wait_prefill_layer(int layer_id, int buffer_id) {
   std::lock_guard<std::mutex> lock(call_mutex_);
   check_healthy();
   check_layer(layer_id, "wait_prefill_layer");
-  PrefillBuffer& buffer = buffers_[layer_id % 2];
+  PrefillBuffer& buffer = buffers_[prefill_buffer_id(layer_id, buffer_id, "wait_prefill_layer")];
   if (buffer.layer_id != layer_id) {
     throw std::logic_error(
         "ExpertService.wait_prefill_layer: layer " + std::to_string(layer_id) +

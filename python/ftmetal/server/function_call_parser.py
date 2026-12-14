@@ -32,6 +32,7 @@ from json.decoder import WHITESPACE
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 import partial_json_parser
+from partial_json_parser.core.complete import fix as _partial_json_fix
 from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 from pydantic import BaseModel
@@ -87,6 +88,7 @@ TOOLS_TAG_LIST = [
     "<｜DSML｜ calls>",
     "<｜DSML｜ invoke",
     "<atem:function_calls>",
+    "<|content_invoke_tool_json|>",
 ]
 
 
@@ -3602,6 +3604,224 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
     param_tag = " parameter"
 
 
+class Inkling2Detector(BaseFormatDetector):
+    """Inkling 2 tool calls as ``Inkling2ReasoningParser`` hands them over:
+
+        <|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Paris"}}<|end_message|>
+
+    one block per call (the model's ``<|message_model|>name`` header is dropped upstream).
+    Streaming sends the name once ``{"name":...,"args":{`` is out, as the template writes it,
+    then the raw text of the ``args`` object as it decodes; a block of any other shape goes out
+    whole when it closes.
+    """
+
+    toolcall_opener = "<|content_invoke_tool_json|>"
+    _head = re.compile(
+        r'\s*\{\s*"name"\s*:\s*("(?:[^"\\]|\\.)*")\s*,\s*"(?:args|arguments)"\s*:\s*(?=\{)'
+    )
+
+    def __init__(self):
+        super().__init__()
+        self.bot_token = "<|content_invoke_tool_json|>"
+        self.eot_token = "<|end_message|>"
+        self.tool_call_separator = ""
+        # the block being streamed: {"args_at": where its args object starts in the body,
+        # "scanned", "depth", "state": the scan of that object, "end": where it closes,
+        # "streamed": the args text sent, "drop": unknown tool}
+        self._open: dict | None = None
+
+    def has_tool_call(self, text: str) -> bool:
+        return self.bot_token in text
+
+    def _call(self, body: str, tools: List[Tool]) -> Optional[ToolCallItem]:
+        try:
+            obj = json.loads(body)
+        except json.JSONDecodeError:
+            logger.warning(f"inkling2: tool call body is not JSON: {body[:200]!r}")
+            return None
+        if not isinstance(obj, dict) or not isinstance(obj.get("name"), str):
+            logger.warning(f"inkling2: tool call without a name: {body[:200]!r}")
+            return None
+        name = obj["name"]
+        indices = self._get_tool_indices(tools)
+        if name not in indices:
+            logger.warning(f"Model attempted to call undefined function: {name}")
+            if not _should_forward_unknown_tool(name):
+                return None
+        args = obj.get("args", obj.get("arguments", {}))
+        return ToolCallItem(
+            tool_index=indices.get(name, -1),
+            name=name,
+            parameters=json.dumps(args, ensure_ascii=False),
+        )
+
+    def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
+        # the text outside the blocks, as streaming sends it; a block left open ends it
+        normal: list[str] = []
+        calls: list[ToolCallItem] = []
+        at = 0
+        while True:
+            start = text.find(self.bot_token, at)
+            end = -1 if start == -1 else text.find(self.eot_token, start)
+            if end == -1:
+                normal.append(text[at:] if start == -1 else text[at:start])
+                break
+            normal.append(text[at:start])
+            call = self._call(text[start + len(self.bot_token) : end], tools)
+            if call is not None:
+                calls.append(call)
+            at = end + len(self.eot_token)
+        return StreamingParseResult(
+            normal_text="".join(normal).replace(self.eot_token, ""), calls=calls
+        )
+
+    def parse_streaming_increment(self, new_text: str, tools: List[Tool]) -> StreamingParseResult:
+        self._buffer += new_text
+        normal: list[str] = []
+        calls: list[ToolCallItem] = []
+        while True:
+            buf = self._buffer
+            start = buf.find(self.bot_token)
+            if start == -1:
+                hold = max(
+                    self._ends_with_partial_token(buf, self.bot_token),
+                    self._ends_with_partial_token(buf, self.eot_token),
+                )
+                normal.append(buf[: len(buf) - hold])
+                self._buffer = buf[len(buf) - hold :]
+                break
+            normal.append(buf[:start])
+            body_at = start + len(self.bot_token)
+            end = buf.find(self.eot_token, body_at)
+            if end == -1:
+                self._buffer = buf[start:]
+                self._stream_args(buf[body_at:], tools, calls)
+                break
+            self._buffer = buf[end + len(self.eot_token) :]
+            self._close_block(buf[body_at:end], tools, calls)
+            if calls:
+                break  # text after a call goes out on the next drain step, after the call
+        return StreamingParseResult(
+            normal_text="".join(normal).replace(self.eot_token, ""), calls=calls
+        )
+
+    def _stream_args(self, body: str, tools: List[Tool], calls: list[ToolCallItem]) -> None:
+        if self._open is None:
+            m = self._head.match(body)
+            if m is None:
+                return
+            try:
+                name = json.loads(m.group(1))
+            except json.JSONDecodeError:
+                return  # an escape JSON does not have: the block is dropped when it closes
+            drop = name not in self._get_tool_indices(tools)
+            if drop:
+                logger.warning(f"Model attempted to call undefined function: {name}")
+                drop = not _should_forward_unknown_tool(name)
+            self._open = {
+                "args_at": m.end(),
+                "scanned": m.end(),
+                "depth": 0,
+                "state": 0,
+                "end": None,
+                "streamed": "",
+                "drop": drop,
+            }
+            if drop:
+                return
+            self.prev_tool_call_arr.append({"name": name, "arguments": {}})
+            self.streamed_args_for_tool.append("")
+            calls.append(
+                ToolCallItem(tool_index=len(self.prev_tool_call_arr) - 1, name=name, parameters="")
+            )
+        if self._open["drop"]:
+            return
+        upto = len(body) - self._ends_with_partial_token(body, self.eot_token)
+        args = self._scan_args(self._open, body, upto)
+        # a backslash waits for what it escapes: a call cut after it could not be closed
+        self._send_args(self._open, args[:-1] if self._open["state"] == 2 else args, calls)
+
+    @staticmethod
+    def _scan_args(block: dict, body: str, upto: int) -> str:
+        """The block's args object as far as ``upto`` of ``body``, never past the brace that
+        closes it: what follows, the outer object's brace or another key, is not arguments."""
+        at, depth, state = block["scanned"], block["depth"], block["state"]
+        while at < upto and block["end"] is None:
+            ch = body[at]
+            at += 1
+            if state:  # inside a string; 2 after a backslash
+                state = 1 if state == 2 or ch not in '\\"' else 2 if ch == "\\" else 0
+            elif ch == '"':
+                state = 1
+            elif ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth == 0:
+                    block["end"] = at
+        block.update(scanned=at, depth=depth, state=state)
+        return body[block["args_at"] : at]
+
+    def _send_args(self, block: dict, ready: str, calls: list[ToolCallItem]) -> None:
+        fragment = ready[len(block["streamed"]) :]
+        if fragment:
+            block["streamed"] = ready
+            self.streamed_args_for_tool[-1] = ready
+            calls.append(
+                ToolCallItem(tool_index=len(self.prev_tool_call_arr) - 1, parameters=fragment)
+            )
+
+    def _end_args(self, block: dict, args: str, calls: list[ToolCallItem]) -> None:
+        """Sends the rest of a streamed call's arguments and records them. Arguments that are
+        not JSON (a call the generation cut off) keep what parses, and end as JSON where what
+        was sent already is the start of it."""
+        try:
+            parsed = json.loads(args)
+        except json.JSONDecodeError:
+            logger.warning(f"inkling2: tool call arguments are not JSON: {args[:200]!r}")
+            try:
+                head, tail = _partial_json_fix(args, Allow.ALL)
+                parsed = json.loads(head + tail)
+            except Exception:
+                # not a prefix of any JSON (mismatched brackets raise an AssertionError there)
+                self._send_args(block, args, calls)
+                return
+            sent = block["streamed"]
+            if (head + tail).startswith(sent):
+                args = head + tail
+            elif sent.startswith(head) and not sent[len(head) :].strip():
+                args = sent + tail
+        self._send_args(block, args, calls)
+        self.prev_tool_call_arr[-1]["arguments"] = parsed
+
+    def _close_block(self, body: str, tools: List[Tool], calls: list[ToolCallItem]) -> None:
+        opened, self._open = self._open, None
+        if opened is None:
+            call = self._call(body, tools)
+            if call is None:
+                return
+            ordinal = len(self.prev_tool_call_arr)
+            self.prev_tool_call_arr.append(
+                {"name": call.name, "arguments": json.loads(call.parameters)}
+            )
+            self.streamed_args_for_tool.append(call.parameters)
+            calls.append(ToolCallItem(tool_index=ordinal, name=call.name, parameters=""))
+            calls.append(ToolCallItem(tool_index=ordinal, parameters=call.parameters))
+        elif not opened["drop"]:
+            self._end_args(opened, self._scan_args(opened, body, len(body)), calls)
+
+    def finalize_streaming(self) -> List[ToolCallItem]:
+        """End-of-stream hook (FunctionCallParser.finalize_stream): a block still streaming
+        ends here, and leaves nothing for recover_truncated_call to parse into a second call."""
+        opened, self._open = self._open, None
+        calls: list[ToolCallItem] = []
+        if opened is not None:
+            body, self._buffer = self._buffer[len(self.bot_token) :], ""
+            if not opened["drop"]:
+                self._end_args(opened, self._scan_args(opened, body, len(body)), calls)
+        return calls
+
+
 class FunctionCallParser:
     """
     Parser for function/tool calls in model outputs.
@@ -3618,6 +3838,7 @@ class FunctionCallParser:
         "gpt-oss": GptOssDetector,
         "gpt_oss": GptOssDetector,
         "glm47": Glm47Detector,
+        "inkling2": Inkling2Detector,
         "llama3": Llama32Detector,
         "minimax": MiniMaxDetector,
         "minimax_m3": MiniMaxM3Detector,
