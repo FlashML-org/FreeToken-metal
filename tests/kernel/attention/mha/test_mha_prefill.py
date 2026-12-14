@@ -210,6 +210,12 @@ CASES = [
     Case(*ACROSS, group=2, page_size=16, window=1024, kv_int8=True),
     Case((5,), (60,), page_size=16, window=13, spans=(((10, 37),),), kv_int8=True),
     Case(*UNEQUAL, head_dim=128, page_size=4, has_sinks=True, kv_int8=True),
+    # Column passes of an odd number of 16-code loads.
+    Case((37,), (20,), head_dim=416, group=2, dtype=mx.float32, kv_int8=True),
+    # A bias by distance over int8 pools: one pass over a prefix longer than the table, and the
+    # merge.
+    Case((37,), (5,), head_dim=128, group=3, page_size=16, rel_extent=12, kv_int8=True),
+    Case(*SHORT_AND_LONG, head_dim=128, group=3, num_partitions=3, rel_extent=64, kv_int8=True),
 ]
 
 

@@ -67,6 +67,7 @@ REPLAY_BATCHES = [
     ([5, 300, 32768, 2049], 1, 1024, mx.bfloat16),
     ([5, 300, 32768, 2049], 0, 0, mx.int8),
     ([2049, 7, 300], 1, 0, mx.int8),
+    ([5, 300, 32768, 2049], 1, 1024, mx.int8),
 ]
 WINDOW_FULL_SLOTS = 16384
 
@@ -184,6 +185,31 @@ FULL_CASES = [
     Case((0, 2049, 7), (100, 33, 1), 256, kv_int8=True),
     Case((5000, 0), (64, 2048), 512, kv_int8=True),
     Case((300,), (2,), 128, dtype=mx.float32, kv_int8=True),
+    # A bias by distance over int8 pools: decode (a table ending inside a block of 32 keys)
+    # and prefill.
+    Case(*EIGHT, 128, num_heads=24, num_kv_heads=8, rel_extent=1024, kv_int8=True),
+    Case(
+        *ONE_LONG,
+        128,
+        num_heads=24,
+        num_kv_heads=8,
+        dtype=mx.float32,
+        rel_extent=700,
+        kv_int8=True,
+    ),
+    Case(
+        (0, 2049, 7), (100, 33, 1), 128, num_heads=24, num_kv_heads=8, rel_extent=1024, kv_int8=True
+    ),
+    Case(
+        (300,),
+        (40,),
+        128,
+        num_heads=24,
+        num_kv_heads=8,
+        dtype=mx.float32,
+        rel_extent=64,
+        kv_int8=True,
+    ),
 ]
 # Gemma4's window layers: D 256, 16 query heads over 8 kv heads.
 WINDOW_CASES = [
@@ -215,6 +241,18 @@ WINDOW_CASES = [
     Case(*AROUND_SEVEN, 256, num_kv_heads=8, dtype=mx.float32, window=7, kv_int8=True),
     Case(*ACROSS, 256, num_kv_heads=8, window=1024, kv_int8=True),
     Case(*FAR_TURN, 128, num_heads=8, num_kv_heads=1, dtype=mx.float32, window=7, kv_int8=True),
+    # Inkling 2's window layers over int8 pools.
+    Case(
+        *AROUND_SEVEN,
+        128,
+        num_heads=24,
+        num_kv_heads=8,
+        dtype=mx.float32,
+        window=7,
+        rel_extent=7,
+        kv_int8=True,
+    ),
+    Case(*ACROSS, 128, num_heads=24, num_kv_heads=8, window=1024, rel_extent=1024, kv_int8=True),
 ]
 
 
@@ -578,8 +616,12 @@ def test_window_step_matches_reference_and_mlx_backend(case: Case) -> None:
     assert max_row_error(out, expected) < PREFILL_MLX_TOLERANCE[case.dtype]
 
 
-@pytest.mark.parametrize("num_dummies", [0, 2])
-def test_window_replay_metadata_matches_reference_and_eager(num_dummies: int) -> None:
+@pytest.mark.parametrize(
+    ("num_dummies", "kv_dtype"), [(0, mx.bfloat16), (2, mx.bfloat16), (2, mx.int8)]
+)
+def test_window_replay_metadata_matches_reference_and_eager(
+    num_dummies: int, kv_dtype: mx.Dtype
+) -> None:
     """A replayed window decode step runs on the window-wide row the eager step builds."""
     num_heads, num_kv_heads, head_dim, window = 16, 8, 256, 1024
     seq_lens = [5, 1024, 3001]
@@ -587,7 +629,7 @@ def test_window_replay_metadata_matches_reference_and_eager(num_dummies: int) ->
     mx.random.seed(size + num_dummies)
     cached_lens = [n - 1 for n in seq_lens]
     pool, page_table, batch = window_pool(
-        cached_lens, [1] * size, num_kv_heads, head_dim, mx.bfloat16, window
+        cached_lens, [1] * size, num_kv_heads, head_dim, mx.bfloat16, window, kv_dtype
     )
     backend, _ = window_backends(pool, page_table, num_heads, head_dim)
     padded_size = size + num_dummies

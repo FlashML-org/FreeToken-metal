@@ -95,34 +95,36 @@ constant constexpr int LDV = DP + PAD;
 constant constexpr int K_SIZE = DP * LDK;
 constant constexpr int V_SIZE = BK * LDV;
 constant constexpr int KV_SHARED_SIZE = K_SIZE > V_SIZE ? K_SIZE : V_SIZE;
-// Staging loads and stores move 16 bytes: a load brings ITEM elements of a pool row, which
-// fill ITEM / VEC staged vectors. KEY_LANES lanes cover consecutive loads of a key's row.
+// Staging loads and stores move 16 bytes: a load brings a chunk of CHUNK elements of a pool
+// row, which fills CHUNK / VEC staged vectors. KEY_LANES lanes cover consecutive chunks of a
+// key's row, and divide the chunks of a pass's columns.
 constant constexpr int VEC = 16 / sizeof(ST);
-constant constexpr int ITEM = 16 / sizeof(KvT);
-constant constexpr int KEY_LANES = DP / ITEM % 8 == 0 ? 8 : DP / ITEM % 4 == 0 ? 4 : 2;
+constant constexpr int CHUNK = 16 / sizeof(KvT);
+constant constexpr int KEY_LANES =
+    DP / CHUNK % 8 == 0 ? 8 : DP / CHUNK % 4 == 0 ? 4 : DP / CHUNK % 2 == 0 ? 2 : 1;
 // The QSA block size as a divisor (1 when QSA is off and nothing divides by it).
 constant constexpr uint QSA_KEYS = QSA > 0 ? QSA : 1;
+#if KV_INT8
 // The first thread that stages a key's scales: where a block's staging loads do not divide
 // evenly among the threads, the first of those that take one fewer.
 constant constexpr uint SCALE_THREAD0 =
-    BK * DP / ITEM % (NSG * 32) <= NSG * 32 - BK ? BK * DP / ITEM % (NSG * 32) : 0;
+    BK * DP / CHUNK % (NSG * 32) <= NSG * 32 - BK ? BK * DP / CHUNK % (NSG * 32) : 0;
+#endif
 using Vec2 = vec<T, 2>;
 using LoadVec = vec<ST, VEC>;
-struct StagedItem {
-  LoadVec part[ITEM / VEC];
+struct StagedChunk {
+  LoadVec part[CHUNK / VEC];
 };
 
 // One 16-byte load of a pool row as staged elements; codes convert exactly.
-inline StagedItem load_item(const device KvT* row) {
-  StagedItem item;
+inline void load_chunk(const device KvT* row, thread StagedChunk& chunk) {
 #if KV_INT8
-  UNROLL for (int j = 0; j < ITEM / VEC; ++j) {
-    item.part[j] = LoadVec(*(const device vec<char, VEC>*)(row + j * VEC));
+  UNROLL for (int j = 0; j < CHUNK / VEC; ++j) {
+    chunk.part[j] = LoadVec(*(const device vec<char, VEC>*)(row + j * VEC));
   }
 #else
-  item.part[0] = *(const device LoadVec*)row;
+  chunk.part[0] = *(const device LoadVec*)row;
 #endif
-  return item;
 }
 
 #if MMA == MMA_MPP
@@ -285,16 +287,17 @@ inline void stage_value(
     uint column_offset,
     uint i,
     threadgroup ST* v_tg) {
-  const uint v_row = i / (DP / ITEM);
-  const uint v_column = i % (DP / ITEM) * ITEM;
-  StagedItem v_item = StagedItem();
+  const uint v_row = i / (DP / CHUNK);
+  const uint v_column = i % (DP / CHUNK) * CHUNK;
+  StagedChunk v_chunk = StagedChunk();
   const uint v_position = key_position(k0 + v_row, kv_end, num_keys, qsa_list);
   if (v_position < kv_end) {
-    v_item = load_item(
-        v_cache + key_row_offset(page_row, v_position, kv_head) + column_offset + v_column);
+    load_chunk(
+        v_cache + key_row_offset(page_row, v_position, kv_head) + column_offset + v_column,
+        v_chunk);
   }
-  UNROLL for (int j = 0; j < ITEM / VEC; ++j) {
-    *(threadgroup LoadVec*)(v_tg + v_row * LDV + v_column + j * VEC) = v_item.part[j];
+  UNROLL for (int j = 0; j < CHUNK / VEC; ++j) {
+    *(threadgroup LoadVec*)(v_tg + v_row * LDV + v_column + j * VEC) = v_chunk.part[j];
   }
 }
 
@@ -346,10 +349,16 @@ inline void stage_value(
 #endif
 #if KV_INT8
 #define KV_SCALE_ARG , device const float* kv_scale [[buffer(18)]]
-#define KV_SCALE kv_scale
+#define KV_SCALE_PARAM device const float* kv_scale,
+#define KV_SCALE kv_scale,
+#define SCALE_TG_PARAM , threadgroup float2* scale_tg
+#define SCALE_TG , scale_tg
 #else
 #define KV_SCALE_ARG
-#define KV_SCALE nullptr
+#define KV_SCALE_PARAM
+#define KV_SCALE
+#define SCALE_TG_PARAM
+#define SCALE_TG
 #endif
 
 template <bool SPLIT>
@@ -357,7 +366,7 @@ inline void mha_prefill_tile(
     device const T* q,
     device const KvT* k_cache,
     device const KvT* v_cache,
-    device const float* kv_scale,
+    KV_SCALE_PARAM
     device const int* page_table,
     device const int4* tiles,
     device const int* block_ends,
@@ -382,8 +391,7 @@ inline void mha_prefill_tile(
     uint lane,
     threadgroup ST* k_tg,
     threadgroup ST* v_tg,
-    threadgroup float2* s_tg,
-    threadgroup float2* scale_tg) {
+    threadgroup float2* s_tg SCALE_TG_PARAM) {
   const int4 tile = tiles[tile_index];
   const uint request = tile.x;
   const uint q_row0 = tile.y;
@@ -445,9 +453,10 @@ inline void mha_prefill_tile(
   const uint thread_index = sg * 32 + lane;
   for (uint block = block_begin; block < block_end; ++block) {
     const uint k0 = block * BK;
+#if KV_INT8
     // BK threads stage the block's scales, K's with the softmax scale folded in.
     const uint scale_key = thread_index - SCALE_THREAD0;
-    if (KV_INT8 && scale_key < BK) {
+    if (scale_key < BK) {
       const uint position = key_position(k0 + scale_key, kv_end, num_keys, qsa_list);
       float2 key_scale = float2(0.0f);
       if (position < kv_end) {
@@ -456,24 +465,26 @@ inline void mha_prefill_tile(
       }
       scale_tg[scale_key] = float2(key_scale.x * scale_log2e, key_scale.y);
     }
+#endif
     for (uint pass = 0; pass < NPASS; ++pass) {
       // Each simdgroup load reads whole lines of few keys: KEY_LANES lanes per K key (keys
       // vary fastest across lane groups for the transposed stores), 32 lanes along a V key.
-      for (uint i = thread_index; i < BK * DP / ITEM; i += NSG * 32) {
+      for (uint i = thread_index; i < BK * DP / CHUNK; i += NSG * 32) {
         const uint k_row = i / KEY_LANES % BK;
-        const uint k_column = i / (KEY_LANES * BK) * (KEY_LANES * ITEM) + i % KEY_LANES * ITEM;
-        StagedItem k_item = StagedItem();
+        const uint k_column = i / (KEY_LANES * BK) * (KEY_LANES * CHUNK) + i % KEY_LANES * CHUNK;
+        StagedChunk k_chunk = StagedChunk();
         const uint k_position = key_position(k0 + k_row, kv_end, num_keys, qsa_list);
         if (k_position < kv_end) {
-          k_item = load_item(
-              k_cache + key_row_offset(page_row, k_position, kv_head) + pass * DP + k_column);
+          load_chunk(
+              k_cache + key_row_offset(page_row, k_position, kv_head) + pass * DP + k_column,
+              k_chunk);
         }
         if (!KV_SHARED) {
           stage_value(
               v_cache, page_row, kv_head, k0, kv_end, num_keys, qsa_list, pass * DP, i, v_tg);
         }
-        UNROLL for (int j = 0; j < ITEM; ++j) {
-          k_tg[(k_column + j) * LDK + k_row] = k_item.part[j / VEC][j % VEC];
+        UNROLL for (int j = 0; j < CHUNK; ++j) {
+          k_tg[(k_column + j) * LDK + k_row] = k_chunk.part[j / VEC][j % VEC];
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -509,8 +520,11 @@ inline void mha_prefill_tile(
     const bool has_bias = REL_BIAS && k0 + BK + rel_extent > group_first_position + 1;
     float block_max = -INFINITY;
     UNROLL for (int i = 0; i < S_LANE; ++i) {
-      float score =
-          s[i] * (KV_INT8 ? scale_tg[element_coord<STile>(lane, i).x].x : scale_log2e);
+#if KV_INT8
+      float score = s[i] * scale_tg[element_coord<STile>(lane, i).x].x;
+#else
+      float score = s[i] * scale_log2e;
+#endif
       const uint key =
           key_position(k0 + element_coord<STile>(lane, i).x, kv_end, num_keys, qsa_list);
       if (has_bias && key <= position && position - key < (uint)rel_extent) {
@@ -539,9 +553,9 @@ inline void mha_prefill_tile(
     l = l * correction + fragment_row_sum(block_sum);
     m = m_new;
     UNROLL for (int i = 0; i < O_LANE; ++i) o[i] *= correction;
-    if (KV_INT8) {
-      UNROLL for (int i = 0; i < S_LANE; ++i) s[i] *= scale_tg[element_coord<STile>(lane, i).x].y;
-    }
+#if KV_INT8
+    UNROLL for (int i = 0; i < S_LANE; ++i) s[i] *= scale_tg[element_coord<STile>(lane, i).x].y;
+#endif
 
     for (uint pass = 0; pass < NPASS; ++pass) {
       if (KV_SHARED) {
@@ -549,7 +563,7 @@ inline void mha_prefill_tile(
         if (NPASS == 1) {
           threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        for (uint i = thread_index; i < BK * DP / ITEM; i += NSG * 32) {
+        for (uint i = thread_index; i < BK * DP / CHUNK; i += NSG * 32) {
           stage_value(
               v_cache, page_row, kv_head, k0, kv_end, num_keys, qsa_list, pass * DP, i, v_tg);
         }
@@ -601,11 +615,13 @@ inline void mha_prefill_tile(
     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup ST kv_tg[KV_SHARED ? KV_SHARED_SIZE : K_SIZE + V_SIZE];
   threadgroup float2 s_tg[DS > 1 ? NSG * S_LANE / 2 * 32 : 1];
-  threadgroup float2 scale_tg[KV_INT8 ? BK : 1];
+#if KV_INT8
+  threadgroup float2 scale_tg[BK];
+#endif
   mha_prefill_tile<false>(
-      q, k_cache, v_cache, KV_SCALE, page_table, tiles, BLOCK_ENDS, QSA_LISTS, TILE_SINKS,
+      q, k_cache, v_cache, KV_SCALE page_table, tiles, BLOCK_ENDS, QSA_LISTS, TILE_SINKS,
       REL_BIAS_TABLE, out, nullptr, nullptr, max_pages, scale_log2e, tgpig.x, tgpig.y, 0, 1, sg,
-      lane, kv_tg, kv_tg + (KV_SHARED ? 0 : K_SIZE), s_tg, scale_tg);
+      lane, kv_tg, kv_tg + (KV_SHARED ? 0 : K_SIZE), s_tg SCALE_TG);
 }
 
 [[kernel, max_total_threads_per_threadgroup(NSG * 32)]] void mha_prefill_partials(
@@ -625,11 +641,13 @@ inline void mha_prefill_tile(
     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup ST kv_tg[KV_SHARED ? KV_SHARED_SIZE : K_SIZE + V_SIZE];
   threadgroup float2 s_tg[DS > 1 ? NSG * S_LANE / 2 * 32 : 1];
-  threadgroup float2 scale_tg[KV_INT8 ? BK : 1];
+#if KV_INT8
+  threadgroup float2 scale_tg[BK];
+#endif
   mha_prefill_tile<true>(
-      q, k_cache, v_cache, KV_SCALE, page_table, tiles, BLOCK_ENDS, QSA_LISTS, nullptr,
+      q, k_cache, v_cache, KV_SCALE page_table, tiles, BLOCK_ENDS, QSA_LISTS, nullptr,
       REL_BIAS_TABLE, nullptr, part_acc, part_ml, max_pages, scale_log2e, tgpig.x, tgpig.y,
-      tgpig.z, tptg.z, sg, lane, kv_tg, kv_tg + (KV_SHARED ? 0 : K_SIZE), s_tg, scale_tg);
+      tgpig.z, tptg.z, sg, lane, kv_tg, kv_tg + (KV_SHARED ? 0 : K_SIZE), s_tg SCALE_TG);
 }
 
 // Buffers: 0 part_acc, 1 part_ml (as above), 2 tiles, 3 out [num_tokens, HKV * G, D],

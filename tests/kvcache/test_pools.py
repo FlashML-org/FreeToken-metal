@@ -117,10 +117,11 @@ def test_int8_pool_reads_back_rounded_rows() -> None:
     assert sum(array.nbytes for array in pool.arrays()) == pool.num_tokens * spec.token_bytes(
         mx.float32, mx.int8
     )
+    scale = pool.kv_scale_cache(7)
     replayed = [array + 1 for array in pool.arrays()]
     pool.set_arrays(replayed)
     assert all(mx.array_equal(a, b) for a, b in zip(pool.arrays(), replayed, strict=True))
-    assert mx.array_equal(pool.kv_scale_cache(7), replayed[5])
+    assert mx.array_equal(pool.kv_scale_cache(7), scale + 1)
 
 
 def test_linear_state_pool_alloc_clear_copy_free() -> None:

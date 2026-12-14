@@ -184,6 +184,12 @@ def test_int8_kv_cache_backends_agree_near_mlx_lm(tmp_path: Path) -> None:
     assert mx.allclose(logits["metal"][0], expected_logits[-1], atol=2e-2, rtol=2e-2)
 
 
+def test_int8_kv_cache_refuses_a_head_dim_off_32(tmp_path: Path) -> None:
+    save_checkpoint(build_reference(0, {**TINY_TEXT_CONFIG, "head_dim": 48}), tmp_path, None)
+    with pytest.raises(ValueError, match="multiples of 32, full has 48"):
+        make_scheduler(tmp_path, page_size=1, kv_cache_dtype="int8")
+
+
 def test_two_requests_batched_match_single(tmp_path: Path) -> None:
     model = build_reference(seed=3)
     save_checkpoint(model, tmp_path, quantization=None)

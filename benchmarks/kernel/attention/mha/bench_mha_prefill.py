@@ -36,6 +36,7 @@ from ftmetal.kernel.attention.mha.mha_prefill import (
     flash_prefill,
     prefill_tiles,
 )
+from ftmetal.kernel.kvcache.kv_read_int8 import kv_read_int8
 from ftmetal.kernel.kvcache.pool_rows import kv_write_int8
 
 PAGE_SIZE = 1
@@ -112,10 +113,9 @@ class PrefillCall:
 
     def sdpa(self, q: mx.array) -> mx.array:
         if self.kv_scale is not None:
-            slots = self.page_table[0]
-            scale = self.kv_scale[slots]
-            keys = (self.k_cache[slots].astype(mx.float32) * scale[..., 0:1]).astype(q.dtype)
-            values = (self.v_cache[slots].astype(mx.float32) * scale[..., 1:2]).astype(q.dtype)
+            keys, values = kv_read_int8(
+                self.k_cache, self.v_cache, self.kv_scale, self.page_table[0], q.dtype
+            )
         elif self.cached_len > 0:
             keys = mx.concatenate([self.k_cache[self.prefix], self.k])
             values = mx.concatenate([self.v_cache[self.prefix], self.v])
