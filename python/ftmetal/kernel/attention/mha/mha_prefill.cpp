@@ -99,6 +99,10 @@ mx::array make_flash_prefill(
     throw std::invalid_argument(
         "ftmetal mha_prefill: num_passes must divide head_split, and share the K/V buffer");
   }
+  if (kv_scale && head_dim / num_passes % 16 != 0) {
+    throw std::invalid_argument(
+        "ftmetal mha_prefill: int8 pools need column passes of whole 16-code loads");
+  }
   if (num_partitions < 1) {
     throw std::invalid_argument("ftmetal mha_prefill: num_partitions must be >= 1");
   }

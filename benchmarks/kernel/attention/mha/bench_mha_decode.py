@@ -20,11 +20,13 @@ from __future__ import annotations
 
 import argparse
 import sys
+from typing import get_args
 
 import mlx.core as mx
 import numpy as np
 
 from benchmarks.timing import best_seconds_per_call
+from ftmetal.engine.config import KVCacheDtypeChoice
 from ftmetal.kernel.attention.mha.mha_decode import flash_decode
 from ftmetal.kernel.kvcache.pool_rows import kv_write_int8
 
@@ -70,7 +72,7 @@ def main() -> int:
     parser.add_argument("--num-heads", type=int, default=16)
     parser.add_argument("--num-kv-heads", type=int, default=2)
     parser.add_argument("--head-dim", type=int, default=256)
-    parser.add_argument("--kv-cache-dtype", choices=["auto", "bf16", "int8"], default="auto")
+    parser.add_argument("--kv-cache-dtype", choices=get_args(KVCacheDtypeChoice), default="auto")
     args = parser.parse_args()
     lengths = [int(length) for length in args.lengths.split(",")]
     num_slots = args.batch_size * max(lengths)

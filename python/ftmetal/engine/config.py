@@ -12,7 +12,8 @@ working set less a headroom; the two cache size fields are checked exclusive her
 flags; moe_victim_cache_gib sizes the offload's host victim cache, which FreeToken does not
 have; no kv_reserve_tokens and no moe_cache_auto: what the KV pools keep before the experts is
 the context (reserved_context_tokens), and an offload without a cache size gives the experts
-the rest.
+the rest; kv_cache_dtype takes auto, bf16 and int8 (FreeToken's int8_per_token_head, of its
+KV formats the one stored here) and resolves to a dtype (kv_dtype), not to a KVFormat.
 """
 
 from __future__ import annotations

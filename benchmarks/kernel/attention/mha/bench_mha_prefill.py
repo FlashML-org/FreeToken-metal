@@ -25,11 +25,13 @@ from __future__ import annotations
 import argparse
 import sys
 from dataclasses import dataclass
+from typing import get_args
 
 import mlx.core as mx
 import numpy as np
 
 from benchmarks.timing import best_seconds_per_call
+from ftmetal.engine.config import KVCacheDtypeChoice
 from ftmetal.kernel.attention.mha.mha_prefill import (
     MhaPrefillMma,
     default_mma,
@@ -146,7 +148,7 @@ def main() -> int:
     parser.add_argument("--head-dim", type=int, default=256)
     parser.add_argument("--sliding-window", type=int, default=None)
     parser.add_argument("--mma", choices=["simdgroup", "mpp"], default=None)
-    parser.add_argument("--kv-cache-dtype", choices=["auto", "bf16", "int8"], default="auto")
+    parser.add_argument("--kv-cache-dtype", choices=get_args(KVCacheDtypeChoice), default="auto")
     args = parser.parse_args()
     mma = default_mma() if args.mma is None else args.mma
     shape = AttentionShape(
