@@ -15,7 +15,8 @@ no --moe-cpu-threads, --moe-cpu-layers, --moe-hybrid-max-fetch or --moe-prefill-
 --moe-victim-cache-gib is this engine's own; no --kv-reserve-tokens and no --moe-cache-auto:
 an offload without a cache size and auto's resident check keep the context, --num-token
 (FreeToken's --num-tokens, also --context-length), --max-seq-len or 64K tokens, before the
-experts. --api-key defaults to FTMETAL_API_KEY.
+experts. --kv-cache-dtype takes auto, bf16 and int8 (FreeToken's int8_per_token_head), none of
+its fp8 and fp4 formats. --api-key defaults to FTMETAL_API_KEY.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from ftmetal.engine.config import (
     DEFAULT_RESERVED_CONTEXT_TOKENS,
     CacheTypeChoice,
     EngineConfig,
+    KVCacheDtypeChoice,
     MoeStrategyChoice,
     command_graph_from_env,
 )
@@ -414,6 +416,14 @@ def parse_args(argv: list[str], prog: str) -> ServerArgs:
         "linear attention); naive reuses nothing",
     )
     parser.add_argument(
+        "--kv-cache-dtype",
+        choices=get_args(KVCacheDtypeChoice),
+        default=ServerArgs.kv_cache_dtype,
+        help="what the KV cache stores keys and values in: auto is the model's dtype (bf16); "
+        "int8 is one byte per element with a scale per key and per value vector, about "
+        "twice the context in the same memory",
+    )
+    parser.add_argument(
         "--swa-windows",
         type=positive_int,
         metavar="N",
@@ -706,6 +716,7 @@ def parse_args(argv: list[str], prog: str) -> ServerArgs:
         num_token_override=namespace.num_token_override,
         page_size=namespace.page_size,
         cache_type=namespace.cache_type,
+        kv_cache_dtype=namespace.kv_cache_dtype,
         swa_windows=namespace.swa_windows,
         linear_state_checkpoints=namespace.linear_state_checkpoints,
         attention_backend=namespace.attention_backend,

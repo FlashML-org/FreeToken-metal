@@ -14,7 +14,9 @@ queries see the span's later keys: spans across tiles, from a cached prefix, cut
 chunk end, longer than the window, and with split-KV. Learned sinks join each softmax's denominator:
 in the one-pass kernel and the merge, beside partitions with no keys, under a window. A bias by
 distance comes with a sink per query: over a prefix longer than its table, in the merge, under a
-window. Every case runs on both GEMM paths.
+window. Int8 pools hold the reference quantizer's codes of the same rows, the rows past a
+request's keys at a NaN scale, and the reference attends the codes times their scales. Every
+case runs on both GEMM paths.
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ from ftmetal.kernel.attention.mha.mha_prefill import (
     flash_prefill,
     prefill_tiles,
 )
-from ftmetal.kernel.ref import flash_prefill_ref
+from ftmetal.kernel.ref import flash_prefill_ref, kv_quantize_ref
 
 NUM_KV_HEADS = 2
 SPARE_PAGES = 3
@@ -74,6 +76,7 @@ class Case:
     has_sinks: bool = False
     # A bias table of this many distances and a sink per query (Inkling 2); 0 for neither.
     rel_extent: int = 0
+    kv_int8: bool = False
 
     def __str__(self) -> str:
         lens = "+".join(f"{c}:{e}" for c, e in zip(self.cached_lens, self.extend_lens))
@@ -89,6 +92,8 @@ class Case:
             label += "-sinks"
         if self.rel_extent:
             label += f"-rel{self.rel_extent}"
+        if self.kv_int8:
+            label += "-int8"
         return label
 
     def block_ends(self) -> list[int] | None:
@@ -194,6 +199,23 @@ CASES = [
     Case((4096,), (40,), head_dim=128, group=3, page_size=16, dtype=mx.float32, rel_extent=1024),
     Case(*SHORT_AND_LONG, head_dim=128, group=3, num_partitions=3, rel_extent=64),
     Case(*FAR_TURN, head_dim=128, group=3, page_size=16, window=1024, rel_extent=1024),
+    # Int8 pools: each staging plan, a key block across pages, split-KV with partitions that
+    # read nothing, a window, an image span, sinks; D 32, two 16-code loads a key.
+    Case((0,), (37,), kv_int8=True),
+    Case(*UNEQUAL, head_dim=32, page_size=4, kv_int8=True),
+    Case(*UNEQUAL, page_size=4, kv_int8=True),
+    Case(*SHORT_AND_LONG, head_dim=128, group=3, dtype=mx.float32, num_partitions=7, kv_int8=True),
+    Case(*UNEQUAL, head_dim=512, kv_int8=True),
+    Case(*SHORT_AND_LONG, head_dim=512, page_size=16, dtype=mx.float32, kv_int8=True),
+    Case(*ACROSS, group=2, page_size=16, window=1024, kv_int8=True),
+    Case((5,), (60,), page_size=16, window=13, spans=(((10, 37),),), kv_int8=True),
+    Case(*UNEQUAL, head_dim=128, page_size=4, has_sinks=True, kv_int8=True),
+    # Column passes of an odd number of 16-code loads.
+    Case((37,), (20,), head_dim=416, group=2, dtype=mx.float32, kv_int8=True),
+    # A bias by distance over int8 pools: one pass over a prefix longer than the table, and the
+    # merge.
+    Case((37,), (5,), head_dim=128, group=3, page_size=16, rel_extent=12, kv_int8=True),
+    Case(*SHORT_AND_LONG, head_dim=128, group=3, num_partitions=3, rel_extent=64, kv_int8=True),
 ]
 
 
@@ -259,6 +281,17 @@ def test_matches_sdpa(case: Case, mma: MhaPrefillMma) -> None:
         rel_bias = REL_BIAS_SCALE * mx.random.normal((num_tokens, num_heads, case.rel_extent))
     elif case.has_sinks:
         sinks = (SINK_SCALE * mx.random.normal((num_heads,))).astype(case.dtype)
+    if case.kv_int8:
+        # Int8 codes and their (K, V) scales [slots, Hkv, 2]; an unread row keeps nonzero
+        # codes at a NaN scale.
+        is_unread = mx.isnan(k_cache[..., :1])
+        k_cache, k_scale = kv_quantize_ref(mx.where(is_unread, 1.0, k_cache))
+        v_cache, v_scale = kv_quantize_ref(mx.where(is_unread, 1.0, v_cache))
+        kv_scale = mx.where(is_unread, mx.nan, mx.concatenate([k_scale, v_scale], axis=-1))
+        keys, values = k_cache * kv_scale[..., 0:1], v_cache * kv_scale[..., 1:2]
+    else:
+        kv_scale = None
+        keys, values = k_cache, v_cache
     out = flash_prefill(
         q,
         k_cache,
@@ -272,11 +305,12 @@ def test_matches_sdpa(case: Case, mma: MhaPrefillMma) -> None:
         ends,
         sinks,
         rel_bias,
+        kv_scale,
     )
     expected = flash_prefill_ref(
         q,
-        k_cache,
-        v_cache,
+        keys,
+        values,
         table,
         extend_lens,
         cached_lens,

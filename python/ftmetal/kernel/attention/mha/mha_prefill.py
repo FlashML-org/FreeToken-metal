@@ -135,21 +135,31 @@ def default_mma() -> MhaPrefillMma:
 
 
 def threadgroup_memory_bytes(
-    head_dim: int, block_k: int, head_split: int, itemsize: int, kv_shared: bool, num_passes: int
+    head_dim: int,
+    block_k: int,
+    head_split: int,
+    itemsize: int,
+    kv_shared: bool,
+    num_passes: int,
+    kv_int8: bool,
 ) -> int:
     """mha_prefill.metal's threadgroup arrays: K transposed [D / num_passes, BK] and V
     [BK, D / num_passes] with rows padded by 16 bytes (one buffer for both when kv_shared),
-    and with a head split each simdgroup's [8, BK] fp32 partial scores."""
+    with a head split each simdgroup's [8, BK] fp32 partial scores, and over int8 pools the
+    block's [BK, 2] fp32 scales."""
     columns = head_dim // num_passes
     key_bytes = columns * block_k * itemsize
     value_bytes = block_k * (columns + 16 // itemsize) * itemsize
     staged_bytes = max(key_bytes, value_bytes) if kv_shared else key_bytes + value_bytes
     num_simdgroups = THREADGROUP_ROWS // FRAGMENT_ROWS * head_split
     score_bytes = num_simdgroups * FRAGMENT_ROWS * block_k * 4 if head_split > 1 else 0
-    return staged_bytes + score_bytes
+    scale_bytes = block_k * 2 * 4 if kv_int8 else 0
+    return staged_bytes + score_bytes + scale_bytes
 
 
-def staging_plan(head_dim: int, itemsize: int, mma: MhaPrefillMma) -> tuple[int, int, bool, int]:
+def staging_plan(
+    head_dim: int, itemsize: int, mma: MhaPrefillMma, kv_int8: bool
+) -> tuple[int, int, bool, int]:
     """(head_split, block_k, kv_shared, num_passes): the largest key block whose staging
     fits, in separate K and V buffers when both fit; matmul2d keeps 16-key blocks and
     stages them in column passes instead."""
@@ -164,7 +174,7 @@ def staging_plan(head_dim: int, itemsize: int, mma: MhaPrefillMma) -> tuple[int,
         ]
     for block_k, kv_shared, num_passes in options:
         staged = threadgroup_memory_bytes(
-            head_dim, block_k, head_split, itemsize, kv_shared, num_passes
+            head_dim, block_k, head_split, itemsize, kv_shared, num_passes, kv_int8
         )
         if staged <= THREADGROUP_MEMORY_BYTES:
             return head_split, block_k, kv_shared, num_passes
@@ -184,6 +194,7 @@ def flash_prefill(
     block_ends: mx.array | None = None,
     sinks: mx.array | None = None,
     rel_bias: mx.array | None = None,
+    kv_scale: mx.array | None = None,
 ) -> mx.array:
     """Causal attention of each request's queries over its paged keys.
 
@@ -196,8 +207,10 @@ def flash_prefill(
     count; 0 for text), the window still applying. sinks [Hq] in q's dtype, when given, add each
     query head's learned logit to the softmax's denominator, unscaled; [T, Hq] gives each query
     its own. rel_bias [T, Hq, extent] fp32, when given, adds rel_bias[t, h, d] to query t's
-    logit of the key d positions before it, unscaled, for d < extent. mma picks the GEMMs
-    (default_mma when None). Returns [T, Hq, D].
+    logit of the key d positions before it, unscaled, for d < extent. With kv_scale
+    [num_pages * page_size, Hkv, 2] fp32 the caches are int8 codes, a K or V vector being its
+    codes times its own scale (kv_write_int8). mma picks the GEMMs (default_mma when None).
+    Returns [T, Hq, D].
     """
     num_heads, head_dim = q.shape[1:]
     num_kv_heads = k_cache.shape[1]
@@ -205,7 +218,9 @@ def flash_prefill(
     assert head_dim <= MAX_HEAD_DIM
     assert block_ends is None or rel_bias is None, "no bias is defined for the keys after a query"
     mma = default_mma() if mma is None else mma
-    head_split, block_k, kv_shared, num_passes = staging_plan(head_dim, q.dtype.size, mma)
+    head_split, block_k, kv_shared, num_passes = staging_plan(
+        head_dim, q.dtype.size, mma, kv_scale is not None
+    )
     return _C.flash_prefill(
         q,
         k_cache,
@@ -225,6 +240,7 @@ def flash_prefill(
         block_ends,
         sinks,
         rel_bias,
+        kv_scale,
     )
 
 
@@ -267,6 +283,7 @@ def flash_prefill_qsa(
     block_size: int,
     scale: float,
     mma: MhaPrefillMma | None = None,
+    kv_scale: mx.array | None = None,
 ) -> mx.array:
     """Block-sparse attention of one request's queries over its paged keys.
 
@@ -276,7 +293,7 @@ def flash_prefill_qsa(
     Query i attends the keys of the block_size-key QSA blocks visible[i] marks (bool
     [Q, num_blocks], num_blocks covering its own block) up to its own position. A tile of
     QSA_THREADGROUP_ROWS // G queries streams its queries' blocks' union once. mma picks
-    the GEMMs (default_mma when None). Returns [Q, Hq, D].
+    the GEMMs (default_mma when None); kv_scale as in flash_prefill. Returns [Q, Hq, D].
     """
     num_heads, head_dim = q.shape[1:]
     num_kv_heads = k_cache.shape[1]
@@ -284,7 +301,9 @@ def flash_prefill_qsa(
     assert head_dim <= MAX_HEAD_DIM and page_table.shape[0] == 1
     assert visible.shape[1] * block_size >= first_position + q.shape[0]
     mma = default_mma() if mma is None else mma
-    head_split, block_k, kv_shared, num_passes = staging_plan(head_dim, q.dtype.size, mma)
+    head_split, block_k, kv_shared, num_passes = staging_plan(
+        head_dim, q.dtype.size, mma, kv_scale is not None
+    )
     tiles, blocks, counts, bits = qsa_prefill_lists(
         visible, first_position, num_heads, num_kv_heads
     )
@@ -307,6 +326,7 @@ def flash_prefill_qsa(
         1,
         mma == "mpp",
         scale,
+        kv_scale,
     )
 
 

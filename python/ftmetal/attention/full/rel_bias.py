@@ -14,6 +14,7 @@ from __future__ import annotations
 import mlx.core as mx
 
 from ftmetal.attention.full.common import FullAttnMetadata
+from ftmetal.kvcache.mha_pool import MHAKVCache
 
 # Score entries (heads x query rows x keys) one block holds at once.
 BLOCK_ENTRIES = 48 << 20
@@ -23,15 +24,16 @@ def attend_rel_bias(
     q: mx.array,
     rel_bias: mx.array,
     sinks: mx.array | None,
-    k_cache: mx.array,
-    v_cache: mx.array,
+    kvcache: MHAKVCache,
+    layer_id: int,
     metadata: FullAttnMetadata,
     page_size: int,
     scale: float,
     sliding_window: int | None,
 ) -> mx.array:
     """q [T, heads, D], rel_bias [T, heads, extent] and sinks [T, heads] or [heads] over the
-    pool's keys, which already hold this step's: [T, heads, D] in q's dtype, computed in fp32."""
+    layer's keys in the pool, which already hold this step's: [T, heads, D] in q's dtype,
+    computed in fp32."""
     assert metadata.block_ends is None, "no bias is defined for the keys after a query"
     num_heads = q.shape[1]
     offsets = mx.arange(page_size, dtype=mx.int32)
@@ -59,8 +61,7 @@ def attend_rel_bias(
                     q[rows],
                     rel_bias[rows],
                     None if sinks is None else sinks[rows] if sinks.ndim == 2 else sinks,
-                    k_cache[key_slots],
-                    v_cache[key_slots],
+                    *kvcache.kv_rows(layer_id, key_slots),
                     first_query - first_key,
                     scale,
                     sliding_window,

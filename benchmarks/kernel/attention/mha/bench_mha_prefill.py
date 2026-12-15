@@ -3,7 +3,7 @@
     uv run python -m benchmarks.kernel.attention.mha.bench_mha_prefill [--shapes 0:2048,30720:64]
         [--repeats 5]
         [--num-heads 16 --num-kv-heads 2 --head-dim 256] [--sliding-window 1024]
-        [--mma simdgroup|mpp]
+        [--mma simdgroup|mpp] [--kv-cache-dtype int8]
 
 One call is one full-attention layer of a one-request prefill chunk: bf16 q [extend, Hq,
 D] over a [slots, Hkv, D] K/V pool at page size 1, the request's keys on shuffled slots.
@@ -16,7 +16,8 @@ a query can see read once) and the TFLOP/s of the visible QK^T and PV products. 
 sliding window the page-table row starts at the chunk's oldest visible key, as the SWA
 backend builds it. Gemma4-26B-A4B: global layers --head-dim 512, window layers
 --num-kv-heads 8 --head-dim 256 --sliding-window 1024. --mma picks the kernel's GEMMs
-(default: the engine's choice for this GPU).
+(default: the engine's choice for this GPU). --kv-cache-dtype int8 reads int8 pools with a
+scale per vector; the gather path then reads every key back from the pool and scales it.
 """
 
 from __future__ import annotations
@@ -24,17 +25,21 @@ from __future__ import annotations
 import argparse
 import sys
 from dataclasses import dataclass
+from typing import get_args
 
 import mlx.core as mx
 import numpy as np
 
 from benchmarks.timing import best_seconds_per_call
+from ftmetal.engine.config import KVCacheDtypeChoice
 from ftmetal.kernel.attention.mha.mha_prefill import (
     MhaPrefillMma,
     default_mma,
     flash_prefill,
     prefill_tiles,
 )
+from ftmetal.kernel.kvcache.kv_read_int8 import kv_read_int8
+from ftmetal.kernel.kvcache.pool_rows import kv_write_int8
 
 PAGE_SIZE = 1
 CALLS_PER_RUN = 20
@@ -47,6 +52,7 @@ class AttentionShape:
     head_dim: int
     sliding_window: int | None
     mma: MhaPrefillMma
+    kv_int8: bool
 
 
 class PrefillCall:
@@ -70,6 +76,18 @@ class PrefillCall:
         self.prefix = mx.array(self.slots[: self.cached_len])
         self.k = self.k_cache[fresh]
         self.v = self.v_cache[fresh]
+        self.kv_scale: mx.array | None
+        if shape.kv_int8:
+            self.k_cache, self.v_cache, self.kv_scale = kv_write_int8(
+                mx.zeros(kv_shape, dtype=mx.int8),
+                mx.zeros(kv_shape, dtype=mx.int8),
+                mx.zeros((seq_len, shape.num_kv_heads, 2), dtype=mx.float32),
+                self.k_cache,
+                self.v_cache,
+                mx.arange(seq_len, dtype=mx.int32),
+            )
+        else:
+            self.kv_scale = None
         self.mask: mx.array | str = "causal"
         if window is not None:
             positions = mx.arange(self.cached_len, len(self.slots))[:, None]
@@ -92,10 +110,15 @@ class PrefillCall:
             self.shape.head_dim**-0.5,
             self.shape.sliding_window,
             self.shape.mma,
+            kv_scale=self.kv_scale,
         )
 
     def sdpa(self, q: mx.array) -> mx.array:
-        if self.cached_len > 0:
+        if self.kv_scale is not None:
+            keys, values = kv_read_int8(
+                self.k_cache, self.v_cache, self.kv_scale, self.page_table[0], q.dtype
+            )
+        elif self.cached_len > 0:
             keys = mx.concatenate([self.k_cache[self.prefix], self.k])
             values = mx.concatenate([self.v_cache[self.prefix], self.v])
         else:
@@ -125,10 +148,16 @@ def main() -> int:
     parser.add_argument("--head-dim", type=int, default=256)
     parser.add_argument("--sliding-window", type=int, default=None)
     parser.add_argument("--mma", choices=["simdgroup", "mpp"], default=None)
+    parser.add_argument("--kv-cache-dtype", choices=get_args(KVCacheDtypeChoice), default="auto")
     args = parser.parse_args()
     mma = default_mma() if args.mma is None else args.mma
     shape = AttentionShape(
-        args.num_heads, args.num_kv_heads, args.head_dim, args.sliding_window, mma
+        args.num_heads,
+        args.num_kv_heads,
+        args.head_dim,
+        args.sliding_window,
+        mma,
+        args.kv_cache_dtype == "int8",
     )
     window = shape.sliding_window
     rng = np.random.default_rng(0)
@@ -140,7 +169,9 @@ def main() -> int:
         call = PrefillCall(shape, cached_len, extend_len, rng)
         q = mx.random.normal((extend_len, shape.num_heads, shape.head_dim)).astype(mx.bfloat16)
         mx.eval(q)
-        kv_bytes = 2 * len(call.slots) * shape.num_kv_heads * shape.head_dim * 2
+        vector_bytes = shape.head_dim * call.k_cache.dtype.size
+        vector_bytes += 0 if call.kv_scale is None else 4
+        kv_bytes = 2 * len(call.slots) * shape.num_kv_heads * vector_bytes
         visible = np.arange(cached_len + 1, cached_len + extend_len + 1)
         visible_pairs = int((visible if window is None else np.minimum(visible, window)).sum())
         flops = 4 * shape.num_heads * shape.head_dim * visible_pairs

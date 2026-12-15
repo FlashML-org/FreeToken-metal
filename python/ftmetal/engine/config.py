@@ -12,7 +12,8 @@ working set less a headroom; the two cache size fields are checked exclusive her
 flags; moe_victim_cache_gib sizes the offload's host victim cache, which FreeToken does not
 have; no kv_reserve_tokens and no moe_cache_auto: what the KV pools keep before the experts is
 the context (reserved_context_tokens), and an offload without a cache size gives the experts
-the rest.
+the rest; kv_cache_dtype takes auto, bf16 and int8 (FreeToken's int8_per_token_head, of its
+KV formats the one stored here) and resolves to a dtype (kv_dtype), not to a KVFormat.
 """
 
 from __future__ import annotations
@@ -42,6 +43,10 @@ from ftmetal.moe.slot_pools import (
 
 # Prefix reuse: radix (the hybrid radix on a model with linear attention) or naive (none).
 CacheTypeChoice = Literal["naive", "radix"]
+# What the paged pools store K and V in: auto is the model's dtype, bf16 names it (the
+# attention kernels read unquantized K and V in the query's dtype); int8 is one byte per
+# element with an fp32 scale per K and per V vector (a token's kv head).
+KVCacheDtypeChoice = Literal["auto", "bf16", "int8"]
 # How routed experts are served: fused keeps them resident, offload reads them into a slot
 # cache, auto picks fused when every expert fits the memory budget.
 MoeStrategyChoice = Literal["auto", "fused", "offload"]
@@ -137,6 +142,7 @@ class EngineConfig:
     # Decode steps between status log lines.
     decode_log_interval: int = 40
     cache_type: CacheTypeChoice = "radix"
+    kv_cache_dtype: KVCacheDtypeChoice = "auto"
     # Linear state checkpoint cache of the hybrid radix cache, in slots on top of the running
     # requests' own, at least one conversation's two; None: kvcache.linear_state_pool's default.
     linear_state_checkpoints: int | None = None
@@ -190,6 +196,12 @@ class EngineConfig:
             raise ValueError(
                 "num_token_override and num_page_override are exclusive: set at most one"
             )
+        if self.kv_cache_dtype not in get_args(KVCacheDtypeChoice):
+            raise ValueError(
+                f"kv_cache_dtype must be auto, bf16 or int8, got {self.kv_cache_dtype!r}"
+            )
+        if self.kv_cache_dtype == "bf16" and self.dtype != mx.bfloat16:
+            raise ValueError(f"kv_cache_dtype bf16 needs a bf16 model, this one runs {self.dtype}")
         if self.moe_cache_policy not in get_args(MoeCachePolicy):
             raise ValueError(f"moe_cache_policy must be lru or lrfu, got {self.moe_cache_policy!r}")
         if self.moe_victim_memory not in get_args(VictimMemoryKind):
@@ -258,6 +270,10 @@ class EngineConfig:
         return parse_model_config(self.architecture, raw_config, quant)
 
     @property
+    def kv_dtype(self) -> mx.Dtype:
+        return mx.int8 if self.kv_cache_dtype == "int8" else self.dtype
+
+    @property
     def max_seq_len(self) -> int:
         if self.max_seq_len_override is not None:
             return self.max_seq_len_override
@@ -292,6 +308,7 @@ __all__ = [
     "DEFAULT_RESERVED_CONTEXT_TOKENS",
     "CacheTypeChoice",
     "EngineConfig",
+    "KVCacheDtypeChoice",
     "MoeStrategyChoice",
     "command_graph_from_env",
     "moe_pack_from_env",

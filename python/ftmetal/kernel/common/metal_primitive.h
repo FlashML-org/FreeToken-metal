@@ -3,6 +3,7 @@
 // mha_decode and mha_prefill.
 #pragma once
 
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -67,11 +68,34 @@ inline std::vector<mx::array> paged_attention_inputs(
       mx::contiguous(lengths, false, stream)};
 }
 
+// With has_kv_scale the scales follow the shared five inputs.
 inline void check_pools_row_contiguous(
     const std::vector<mx::array>& inputs,
-    const std::string& kernel) {
-  if (!inputs[1].flags().row_contiguous || !inputs[2].flags().row_contiguous) {
+    const std::string& kernel,
+    bool has_kv_scale) {
+  if (!inputs[1].flags().row_contiguous || !inputs[2].flags().row_contiguous ||
+      (has_kv_scale && !inputs[5].flags().row_contiguous)) {
     throw std::runtime_error("ftmetal " + kernel + ": k/v cache must be row contiguous");
+  }
+}
+
+// The k/v caches are in q's dtype or, with kv_scale [slots, Hkv, 2] fp32, int8 codes.
+inline void check_kv_dtype(
+    const mx::array& q,
+    const mx::array& k_cache,
+    const mx::array& v_cache,
+    const std::optional<mx::array>& kv_scale,
+    const std::string& kernel) {
+  auto kv_dtype = kv_scale ? mx::int8 : q.dtype();
+  if (k_cache.dtype() != kv_dtype || v_cache.dtype() != kv_dtype) {
+    throw std::invalid_argument(
+        "ftmetal " + kernel + ": k/v cache must be in q's dtype, or int8 with kv_scale");
+  }
+  if (kv_scale &&
+      (kv_scale->dtype() != mx::float32 || kv_scale->ndim() != 3 ||
+       kv_scale->shape(0) != k_cache.shape(0) || kv_scale->shape(1) != k_cache.shape(1) ||
+       kv_scale->shape(2) != 2)) {
+    throw std::invalid_argument("ftmetal " + kernel + ": kv_scale must be fp32 [slots, Hkv, 2]");
   }
 }
 

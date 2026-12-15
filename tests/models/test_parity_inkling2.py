@@ -11,8 +11,9 @@ checkpoint quantized that way must match the reference on its dequantized weight
 dtype served, with the checkpoint in the release's dtypes, a replayed decode must give the eager
 decode's tokens; the numerics are the fp32 tests', the tiny model's logits moving by their own
 size under one bf16 rounding (a 2^-9 change of its embedding moves them 0.07 to 1.2 of the
-largest), so no tolerance against the reference tells a wrong path from rounding. The config
-variants the model does not compute are refused.
+largest), so no tolerance against the reference tells a wrong path from rounding; the same
+holds with the K/V pools in int8, where a code that rounds the other way moves them as far. The
+config variants the model does not compute are refused.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ import pytest
 from ftmetal.attention.metadata import AttnType
 from ftmetal.command_graph import check_same_graph
 from ftmetal.core import SamplingParams
-from ftmetal.engine.config import EngineConfig
+from ftmetal.engine.config import EngineConfig, KVCacheDtypeChoice
 from ftmetal.kvcache.mha_pool import MHAKVCache
 from ftmetal.kvcache.swa_pool import SWAKVCache
 from ftmetal.kvcache.window_state_pool import WindowStatePool
@@ -56,6 +57,7 @@ def make_scheduler(
     max_running_req: int = 2,
     command_graph: bool = True,
     dtype: mx.Dtype = mx.float32,
+    kv_cache_dtype: KVCacheDtypeChoice = "auto",
 ) -> Scheduler:
     config = EngineConfig(
         model_path=str(path),
@@ -66,6 +68,7 @@ def make_scheduler(
         num_page_override=128,
         max_extend_tokens_override=max_extend_tokens,
         command_graph=command_graph,
+        kv_cache_dtype=kv_cache_dtype,
     )
     return Scheduler(config, eos_token_ids={EOS_TOKEN_ID})
 
@@ -158,7 +161,10 @@ def test_float_block_experts_match_their_dequantized_weights(tmp_path: Path) -> 
     assert generate(make_scheduler(tmp_path), [prompt], 8) == [expected]
 
 
-def test_bf16_replayed_decode_matches_eager_decode(tmp_path: Path) -> None:
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "int8"])
+def test_bf16_replayed_decode_matches_eager_decode(
+    tmp_path: Path, kv_cache_dtype: KVCacheDtypeChoice
+) -> None:
     save_checkpoint(release_dtypes(random_weights(seed=19)), tmp_path)
     # Across the window in prefill and in decode, a chunk seam on the way.
     prompt = random_prompt(23, 23)
@@ -169,6 +175,7 @@ def test_bf16_replayed_decode_matches_eager_decode(tmp_path: Path) -> None:
                 max_extend_tokens=16,
                 command_graph=command_graph,
                 dtype=mx.bfloat16,
+                kv_cache_dtype=kv_cache_dtype,
             ),
             [prompt],
             12,

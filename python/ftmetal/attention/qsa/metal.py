@@ -80,6 +80,7 @@ class QSAMetalBackend(QSAAttnBackend, FullAttnMetalBackend):
             key_slots.shape[1],
             1,
             self.scale,
+            kv_scale=self.kvcache.kv_scale_cache(layer_id),
         )
 
     def sparse_prefill(
@@ -126,6 +127,7 @@ class QSAMetalBackend(QSAAttnBackend, FullAttnMetalBackend):
                     first,
                     block_size,
                     self.scale,
+                    kv_scale=self.kvcache.kv_scale_cache(layer_id),
                 )
                 # A chunk's scores and masks are freed before the next chunk builds its own.
                 mx.async_eval(out)

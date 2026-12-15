@@ -8,6 +8,7 @@ token holds the block's pooled, normed and roped key, every other slot its token
 index key, so a block closing in a later forward reads its earlier keys from their slots,
 any page size works and a prefix's pages carry its index keys with them. Under the 3-axis
 rope, every token's rope position is kept at its slot too (FreeToken's rope_positions).
+The index keys stay in the model's dtype when K and V are quantized.
 """
 
 from __future__ import annotations
@@ -34,8 +35,11 @@ class QSAKVCache(MHAKVCache):
         dtype: mx.Dtype,
         layer_ids: tuple[int, ...] | None = None,
         has_rope_positions: bool = False,
+        kv_dtype: mx.Dtype | None = None,
     ) -> None:
-        super().__init__(num_kv_heads, num_layers, head_dim, num_pages, page_size, dtype, layer_ids)
+        super().__init__(
+            num_kv_heads, num_layers, head_dim, num_pages, page_size, dtype, layer_ids, kv_dtype
+        )
         self.index_keys = [
             mx.zeros((self.num_tokens, index_head_dim), dtype=dtype) for _ in self.layer_ids
         ]
@@ -58,6 +62,7 @@ class QSAKVCache(MHAKVCache):
             dtype=config.dtype,
             layer_ids=spec.layer_ids,
             has_rope_positions=spec.has_rope_positions,
+            kv_dtype=config.kv_dtype,
         )
 
     def index_cache(self, layer_id: int) -> mx.array:
@@ -76,17 +81,15 @@ class QSAKVCache(MHAKVCache):
         return [] if self.rope_positions is None else [self.rope_positions]
 
     def arrays(self) -> list[mx.array]:
-        return [*self.k, *self.v, *self.index_keys, *self.rope_arrays()]
+        return [*super().arrays(), *self.index_keys, *self.rope_arrays()]
 
     def set_arrays(self, arrays: list[mx.array]) -> None:
-        count = len(self.k)
-        assert len(arrays) == 3 * count + len(self.rope_arrays())
-        self.k, self.v, self.index_keys = (
-            arrays[:count],
-            arrays[count : 2 * count],
-            arrays[2 * count : 3 * count],
-        )
-        self.rope_positions = None if self.rope_positions is None else arrays[3 * count]
+        count = len(self.index_keys)
+        kv_count = len(super().arrays())
+        assert len(arrays) == kv_count + count + len(self.rope_arrays())
+        super().set_arrays(arrays[:kv_count])
+        self.index_keys = arrays[kv_count : kv_count + count]
+        self.rope_positions = None if self.rope_positions is None else arrays[kv_count + count]
 
 
 __all__ = ["QSAKVCache"]

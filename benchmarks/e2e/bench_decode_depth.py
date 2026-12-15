@@ -1,7 +1,8 @@
 """Decode tok/s at batch size 1 after prompts of several context depths.
 
     uv run python -m benchmarks.e2e.bench_decode_depth /path/to/Qwen3.6-35B-A3B-MLX \\
-        [--attention-backend metal] [--depths 2048,8192,32768] [--decode-steps 64]
+        [--attention-backend metal] [--depths 2048,8192,32768] [--decode-steps 64] \\
+        [--kv-cache-dtype int8]
 
 The model loads once; each depth then runs one greedy request on a random prompt of
 that many tokens and reports the decode rate over its steps after the warm-up, with
@@ -13,12 +14,13 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from typing import get_args
 
 import numpy as np
 
 from ftmetal.attention import SUPPORTED_ATTENTION_BACKENDS
 from ftmetal.core import SamplingParams
-from ftmetal.engine.config import EngineConfig
+from ftmetal.engine.config import EngineConfig, KVCacheDtypeChoice
 from ftmetal.scheduler.scheduler import Scheduler
 
 # The first decode steps compile kernels and fill the allocator cache.
@@ -52,6 +54,7 @@ def main() -> int:
     parser.add_argument("--depths", default="2048,8192,32768")
     parser.add_argument("--decode-steps", type=int, default=64)
     parser.add_argument("--page-size", type=int, default=1)
+    parser.add_argument("--kv-cache-dtype", choices=get_args(KVCacheDtypeChoice), default="auto")
     args = parser.parse_args()
     depths = [int(depth) for depth in args.depths.split(",")]
 
@@ -61,6 +64,7 @@ def main() -> int:
         attention_backend=args.attention_backend,
         max_seq_len_override=max(depths) + args.decode_steps,
         page_size=args.page_size,
+        kv_cache_dtype=args.kv_cache_dtype,
     )
     scheduler = Scheduler(config, eos_token_ids=set())
     params = SamplingParams(temperature=0.0, max_tokens=args.decode_steps, ignore_eos=True)
@@ -70,7 +74,8 @@ def main() -> int:
         steps = decode_step_seconds(scheduler, prompt, params)[WARMUP_STEPS:]
         tokens_per_second = len(steps) / sum(steps)
         print(
-            f"{args.attention_backend} page {args.page_size} depth {depth}: "
+            f"{args.attention_backend} page {args.page_size} kv {args.kv_cache_dtype} "
+            f"depth {depth}: "
             f"{tokens_per_second:.1f} tok/s over {len(steps)} steps "
             f"({1000.0 * sum(steps) / len(steps):.2f} ms per step)",
             flush=True,

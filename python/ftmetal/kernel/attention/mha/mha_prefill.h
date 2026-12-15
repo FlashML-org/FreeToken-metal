@@ -32,7 +32,9 @@ void init_mha_prefill_library(const std::string& source);
 // applying. sinks [Hq] in q's dtype, when given, are each query head's learned logit in the
 // softmax's denominator, unscaled; [num_tokens, Hq] gives each query its own. rel_bias
 // [num_tokens, Hq, extent] fp32, when given, adds rel_bias[t, h, d] to query t's logit of the
-// key d positions before it, unscaled, for d < extent. Returns [num_tokens, Hq, D].
+// key d positions before it, unscaled, for d < extent. With kv_scale
+// [num_pages * page_size, Hkv, 2] fp32 the caches are int8 codes, a K or V vector being its
+// codes times its own scale, kv_scale's (K, V) pair. Returns [num_tokens, Hq, D].
 mx::array flash_prefill(
     const mx::array& q,
     const mx::array& k_cache,
@@ -52,6 +54,7 @@ mx::array flash_prefill(
     const std::optional<mx::array>& block_ends = std::nullopt,
     const std::optional<mx::array>& sinks = std::nullopt,
     const std::optional<mx::array>& rel_bias = std::nullopt,
+    const std::optional<mx::array>& kv_scale = std::nullopt,
     mx::StreamOrDevice s = {});
 
 // flash_prefill's QSA mode, without window or block ends: each tile streams only the keys of
@@ -78,6 +81,7 @@ mx::array flash_prefill_qsa(
     int num_partitions,
     bool mpp,
     float scale,
+    const std::optional<mx::array>& kv_scale = std::nullopt,
     mx::StreamOrDevice s = {});
 
 struct FlashPrefillConfig {
@@ -100,6 +104,7 @@ struct FlashPrefillConfig {
   // 0 none, 1 one row [Hq], 2 a row per query token [num_tokens, Hq].
   int sinks_mode;
   bool has_rel_bias;
+  bool has_kv_scale;
 
   bool operator==(const FlashPrefillConfig&) const = default;
 };
