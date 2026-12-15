@@ -21,11 +21,13 @@ from contextlib import aclosing
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
 from PIL import Image
 from pydantic import JsonValue
 from tokenizers import Tokenizer
 
+from ftmetal.cli import stream_chat
 from ftmetal.core import SamplingParams
 from ftmetal.env import ENV_PREFIX
 from ftmetal.message.frontend import BatchFrontendMsg, UserReply
@@ -38,6 +40,7 @@ from ftmetal.message.tokenizer import (
 from ftmetal.mm import MM_PAD_SHIFT_VALUE
 from ftmetal.mm.config import ENCODER_KINDS, EncoderKind, Modality, MultimodalConfig
 from ftmetal.scheduler.scheduler import ForwardData
+from ftmetal.server.api_models import ChatCompletionRequest, Message
 from ftmetal.server.api_server import FrontendManager, create_app
 from ftmetal.server.args import (
     ServerArgs,
@@ -825,6 +828,24 @@ def test_a_dead_engine_fails_its_requests_and_refuses_new_ones(
     refused = client.post("/v1/chat/completions", json=chat_body())
     assert refused.status_code == 503
     assert refused.json() == {"error": "server unavailable: maintenance failed (restart required)"}
+
+
+@pytest.mark.parametrize("prompt", ["你好", "こんにちは", "👋", "café", "hello"])
+def test_shell_sends_unicode_prompt(prompt: str) -> None:
+    app = FastAPI()
+    received: list[ChatCompletionRequest] = []
+
+    @app.post("/v1/chat/completions")
+    def chat(request: ChatCompletionRequest) -> Response:
+        received.append(request)
+        return Response("data: [DONE]\n\n", media_type="text/event-stream")
+
+    request = ChatCompletionRequest(
+        model="tiny", messages=[Message(role="user", content=prompt)], stream=True
+    )
+    with running_server(app) as port:
+        assert list(stream_chat(f"http://127.0.0.1:{port}", request, api_key=None)) == []
+    assert received[0].messages[0].content == prompt
 
 
 # (route, streamed request body): every protocol aborts a stream its client drops.
