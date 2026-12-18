@@ -13,6 +13,7 @@ from __future__ import annotations
 import mlx.core as mx
 
 from ftmetal.core import Batch
+from ftmetal.env import read_env
 from ftmetal.layers.base import BaseOP
 from ftmetal.layers.embedding import Embedding
 from ftmetal.layers.gdn import IN_PROJ_BA_PARTS, IN_PROJ_QKVZ_PARTS, GatedDeltaNet
@@ -141,14 +142,30 @@ class Qwen3_5MoeForCausalLM(BaseLLMModel):
 
     def finish_loading(self, model_path: str) -> int:
         """Fuse each MoE block's router and shared expert gates (SharedExpertMoE.fuse_gates);
-        holds no host memory."""
+        holds no host memory. Under FTMETAL_FAST_LM_HEAD=1, build the quantized recall
+        shadow of a tied BF16 embedding table for exact greedy LM-head decoding."""
         for layer in self.model.layers:
             layer.mlp.fuse_gates()
+        self._exact_head_enabled = False
+        if self.config.tie_word_embeddings and read_env("FAST_LM_HEAD") == "1":
+            bits_text = read_env("LM_HEAD_BITS")
+            bits = int(bits_text) if bits_text else None
+            candidates_text = read_env("LM_HEAD_CANDIDATES")
+            candidates = int(candidates_text) if candidates_text else None
+            self._exact_head_enabled = self.model.embed_tokens.prepare_exact_lm_head(
+                bits=bits, candidates=candidates
+            )
         return 0
 
     def forward(self, batch: Batch) -> mx.array:
         hidden = select_last_rows(self.model.forward(batch), batch)
         if self.config.tie_word_embeddings:
+            if (
+                getattr(batch, "exact_lm_head", False)
+                and getattr(self, "_exact_head_enabled", False)
+                and hidden.shape[0] == 1
+            ):
+                return self.model.embed_tokens.as_linear_exact(hidden)
             return self.model.embed_tokens.as_linear(hidden)
         return self.lm_head.forward(hidden)
 

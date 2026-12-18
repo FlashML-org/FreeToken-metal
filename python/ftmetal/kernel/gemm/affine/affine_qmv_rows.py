@@ -20,7 +20,7 @@ from ftmetal.kernel.custom import metal_kernel
 SIMDGROUPS_PER_THREADGROUP = 2
 # The input step of MLX's qmv_fast per bit width; mx.quantized_matmul runs one token as qmv_fast
 # when the input size is a multiple of it and the output size of QMV_FAST_OUTPUT_TILE.
-QMV_FAST_INPUT_STEP = {4: 512, 8: 256}
+QMV_FAST_INPUT_STEP = {2: 512, 3: 512, 4: 512, 5: 512, 6: 256, 8: 256}
 QMV_FAST_OUTPUT_TILE = 8
 
 
