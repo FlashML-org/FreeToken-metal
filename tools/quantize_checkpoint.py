@@ -58,11 +58,7 @@ def should_quantize(key: str, tensor: mx.array, group_size: int) -> bool:
     if tensor.dtype not in (mx.bfloat16, mx.float16):
         return False
     out_features, in_features = tensor.shape
-    return (
-        in_features >= MIN_DIM
-        and out_features >= MIN_DIM
-        and in_features % group_size == 0
-    )
+    return in_features >= MIN_DIM and out_features >= MIN_DIM and in_features % group_size == 0
 
 
 def quantize_state(

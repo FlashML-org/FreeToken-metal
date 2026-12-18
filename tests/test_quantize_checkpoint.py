@@ -35,9 +35,7 @@ def test_quantize_checkpoint_tiny_serves(tmp_path: Path) -> None:
         "Qwen3_5MoeForConditionalGeneration",
     )
 
-    stats = quantize_checkpoint_mod.quantize_checkpoint(
-        src, dst, bits=8, group_size=64
-    )
+    stats = quantize_checkpoint_mod.quantize_checkpoint(src, dst, bits=8, group_size=64)
     assert stats["quantized"] > 0
     config = json.loads((dst / "config.json").read_text())
     assert config["quantization"] == {"bits": 8, "group_size": 64, "mode": "affine"}
