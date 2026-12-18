@@ -30,6 +30,7 @@ import mlx.core as mx
 import numpy as np
 from mlx.utils import tree_unflatten
 
+from ftmetal.env import read_env
 from ftmetal.kernel.moe.affine.affine_gather_qmv_pair_codes import affine_gather_qmv_pair_codes
 from ftmetal.kernel.moe.gather_sorted import (
     FLOAT_INPUT_TILE,
@@ -38,7 +39,6 @@ from ftmetal.kernel.moe.gather_sorted import (
     gather_qmm_sorted_pair_codes,
 )
 from ftmetal.kernel.moe.moe_align import ExpertAlignment, moe_align, moe_combine
-from ftmetal.env import read_env
 from ftmetal.kernel.moe.unquantized.moe_bf16_decode import moe_bf16_decode
 from ftmetal.layers.activation import gelu_tanh_and_mul, silu_and_mul, softcap_silu_and_mul
 from ftmetal.layers.base import BaseOP
