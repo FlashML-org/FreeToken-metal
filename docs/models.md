@@ -83,3 +83,21 @@ ftm pack --model DIR
 writes `DIR/experts.packed`, each expert as one record, which the offload cache then reads instead
 of the checkpoint: one read per expert, and for affine checkpoints smaller experts, so more of them
 fit in the cache. Run it once per checkpoint.
+
+## Quantizing an unquantized checkpoint
+
+An unquantized Qwen3.5/Qwen3.6 MoE HF checkpoint (single `model.safetensors`) can be converted to
+MLX affine so the quantized linear/MoE/embedding paths serve it; `tools/quantize_checkpoint.py`
+does this without an mlx-lm install:
+
+```bash
+uv run python tools/quantize_checkpoint.py ~/models/Qwen3.5-0.8B-MoE-A0.6B \
+    ~/models/Qwen3.5-0.8B-MoE-A0.6B-8bit --bits 8
+uv run ftm serve --model ~/models/Qwen3.5-0.8B-MoE-A0.6B-8bit
+```
+
+Large projections and the tied embedding/LM-head table are quantized (group size 64 by default,
+`--bits 4` or `8`); tiny routers, shared-expert gates and norms stay BF16. On Qwen3.5-0.8B-MoE at
+decode depth 2048 (M3 Pro, MLX 0.32.3): BF16 76.7 tok/s; 8-bit 126.0 tok/s (+64%), 4-bit
+180.8 tok/s (+136%). Prefill is 3-5% slower; 8-bit kept 20/20 next-token top-1 predictions vs
+BF16, 4-bit 15/20 (speed-first trade).
