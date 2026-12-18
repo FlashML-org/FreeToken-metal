@@ -24,12 +24,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Literal, NamedTuple, Protocol
 
 import mlx.core as mx
 import numpy as np
 from mlx.utils import tree_unflatten
 
+from ftmetal.env import read_env
 from ftmetal.kernel.moe.affine.affine_gather_qmv_pair_codes import affine_gather_qmv_pair_codes
 from ftmetal.kernel.moe.gather_sorted import (
     FLOAT_INPUT_TILE,
@@ -38,6 +40,7 @@ from ftmetal.kernel.moe.gather_sorted import (
     gather_qmm_sorted_pair_codes,
 )
 from ftmetal.kernel.moe.moe_align import ExpertAlignment, moe_align, moe_combine
+from ftmetal.kernel.moe.unquantized.moe_bf16_decode import moe_bf16_decode
 from ftmetal.layers.activation import gelu_tanh_and_mul, silu_and_mul, softcap_silu_and_mul
 from ftmetal.layers.base import BaseOP
 from ftmetal.layers.quantization.config import AffineScheme, BankSpec, FpBlockScheme, QuantScheme
@@ -46,6 +49,14 @@ from ftmetal.layers.quantization.linear import scale_output
 # From this many (token, expert) pairs the expert-sorted path is at least as fast as the
 # unsorted one; measured on the M4 Pro at Qwen3.6-35B-A3B shapes (256 experts, top-8, 4-bit).
 SORT_MIN_PAIRS = 32
+
+
+@partial(mx.compile, shapeless=True)
+def _weighted_sum(y: mx.array, weights: mx.array) -> mx.array:
+    """Sum each pair's row of y [T, top_k, H] times its routing weight [T, top_k]: one fused
+    generation kernel for the unsorted path's multiply and reduction, the same values as
+    (y * weights[..., None]).sum(axis=-2)."""
+    return (y * weights[..., None]).sum(axis=-2)
 
 
 @dataclass(frozen=True)
@@ -260,7 +271,7 @@ class MoEMethod(ABC):
 
         y = self.glu(mx.expand_dims(x, (-2, -3)), project)
         weights = self.routing_weights(banks, topk_weights, topk_ids)
-        return (y.squeeze(-2) * weights[..., None]).sum(axis=-2)
+        return _weighted_sum(y.squeeze(-2), weights)
 
     def apply_sorted(
         self,
@@ -370,6 +381,43 @@ class MoEMethod(ABC):
 
 
 class UnquantizedMoEMethod(MoEMethod):
+    def apply_slots(
+        self,
+        banks: Mapping[str, mx.array],
+        x: mx.array,
+        topk_weights: mx.array,
+        topk_ids: mx.array,
+        slots: mx.array,
+    ) -> mx.array:
+        """One-token decode over resident bf16 banks runs the fused decode kernels: gate_up
+        GEMV with silu*up, then down GEMV with the routing-weighted sum, in two launches with no
+        index-preparation kernels. Every other shape and method runs the generic path."""
+        if (
+            read_env("MOE_BF16_DECODE") != "0"
+            and type(self) is UnquantizedMoEMethod
+            and self.cfg.activation == "silu"
+            and slots is topk_ids
+            and x.ndim == 2
+            and x.shape[0] == 1
+            and x.dtype == mx.bfloat16
+            and self.cfg.dtype == mx.bfloat16
+            and topk_ids.dtype == mx.int32
+            and topk_ids.shape == topk_weights.shape
+            and topk_ids.shape[0] == 1
+            and self.cfg.hidden % 256 == 0
+            and self.cfg.intermediate % 128 == 0
+            and set(banks) == {"gate_up_proj.weight", "down_proj.weight"}
+        ):
+            return moe_bf16_decode(
+                x,
+                banks["gate_up_proj.weight"],
+                banks["down_proj.weight"],
+                topk_weights,
+                topk_ids,
+                self.cfg.intermediate,
+            )
+        return super().apply_slots(banks, x, topk_weights, topk_ids, slots)
+
     def projection_layout(self, projection: str) -> dict[str, BankSpec]:
         input_size, output_size, _ = self.projections[projection]
         return {"weight": BankSpec((output_size, input_size), self.cfg.dtype)}

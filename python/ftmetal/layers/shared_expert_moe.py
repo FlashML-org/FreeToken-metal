@@ -107,8 +107,8 @@ class SharedExpertMoE(BaseOP):
             )
 
     def fuse_gates(self) -> None:
-        """Replace the router gate and the shared expert gate, when both are affine in one scheme,
-        by one LinearMerged of their rows (LinearMerged.fuse_rows)."""
+        """Replace the router gate and the shared expert gate, when both are affine in one scheme
+        or both unquantized, by one LinearMerged of their rows (LinearMerged.fuse_rows)."""
         fused = LinearMerged.fuse_rows([self.gate, self.shared_expert_gate])
         if fused is not None:
             self.gates = fused
