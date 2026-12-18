@@ -113,6 +113,7 @@ class GraphRunner:
         batch = Batch(reqs=[self.dummy_req] * bs, phase="decode")
         batch.input_ids = mx.zeros((bs,), dtype=mx.int32)
         batch.positions = mx.full((bs,), self.dummy_req.cached_len, dtype=mx.int32)
+        batch.exact_lm_head = bool(getattr(self.model, "_exact_head_enabled", False))
         if self.is_mrope:
             batch.mrope_positions = mx.full((3, bs), self.dummy_req.cached_len, dtype=mx.int32)
         for backend in self.attn_backends.values():

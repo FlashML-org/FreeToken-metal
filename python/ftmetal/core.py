@@ -202,6 +202,8 @@ class Batch:
     mm_rows: mx.array | None = field(default=None, init=False)
     # Per batch token, int32: where its image span ends in its request's keys (0 for text).
     mm_block_ends: np.ndarray | None = field(default=None, init=False)
+    # Greedy exact LM head requested for this forward (FTMETAL_FAST_LM_HEAD).
+    exact_lm_head: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         self.padded_reqs = self.reqs

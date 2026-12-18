@@ -621,7 +621,14 @@ class Engine:
             cache.arm()
         if batch.is_decode and self.lookup_model is not None:
             self.lookup_model.arm_lookups()
-        if self.graph_runner.can_replay(batch):
+        # The exact greedy LM head returns verified-argmax-only logits; use it only when
+        # every row is greedy and unpenalized, and replay a graph only if its capture
+        # used the same head mode (non-greedy runs the full eager head).
+        exact_enabled = bool(getattr(self.model, "_exact_head_enabled", False))
+        batch.exact_lm_head = (
+            exact_enabled and args.temperatures is None and not args.penalized_rows
+        )
+        if self.graph_runner.can_replay(batch) and batch.exact_lm_head == exact_enabled:
             logits = self.graph_runner.replay(batch)
         else:
             logits = self.model.forward(batch)[: batch.size]
