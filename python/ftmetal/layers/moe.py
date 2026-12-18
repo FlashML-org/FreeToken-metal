@@ -37,6 +37,13 @@ from ftmetal.layers.quantization.moe import (
     moe_method,
 )
 from ftmetal.layers.quantization.moe_pending import apply_pending, supports_pending
+from ftmetal.layers.quantization.moe_resident import (
+    apply_resident_decode,
+    supports_resident_decode,
+)
+from ftmetal.layers.quantization.moe_resident import (
+    enabled as resident_decode_enabled,
+)
 from ftmetal.moe.offload_cache import OffloadMoeCache
 
 
@@ -96,7 +103,19 @@ class MoELayer(BaseOP):
         """Expert compute for a routing decision (FreeToken's routed_forward): hidden [T, H],
         weights / ids [T, top_k]; the model computes the routing."""
         banks = dict(tree_flatten(self.parameters()))
-        routed = self.quant_method.apply(banks, hidden_states, topk_weights, topk_ids)
+        method = self.quant_method
+        if (
+            resident_decode_enabled()
+            and isinstance(method, AffineMoEMethod)
+            and supports_resident_decode(method, banks, hidden_states, topk_weights, topk_ids)
+        ):
+            shared = shared_gate = None
+            if shared_expert is not None:
+                shared, shared_gate = shared_expert(hidden_states)
+            return apply_resident_decode(
+                method, banks, hidden_states, topk_weights, topk_ids, shared, shared_gate
+            )
+        routed = method.apply(banks, hidden_states, topk_weights, topk_ids)
         return add_shared_expert(routed, hidden_states, shared_expert)
 
 
