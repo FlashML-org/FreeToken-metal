@@ -30,7 +30,7 @@ from pathlib import Path
 import mlx.core as mx
 
 FAMILIES = ("Qwen3_5MoeForCausalLM", "Qwen3_5MoeForConditionalGeneration")
-MIN_DIM = 64
+MIN_DIM = 32
 
 
 def is_qwen35_moe(config: dict[str, object]) -> bool:
@@ -50,8 +50,10 @@ def is_qwen35_moe(config: dict[str, object]) -> bool:
 def should_quantize(key: str, tensor: mx.array, group_size: int) -> bool:
     """Large 2-D weight arrays whose input width is a multiple of the group size.
 
-    Anything narrower than 64 rows/columns (routers, shared-expert gates, in_proj_a/b) stays in
-    the checkpoint dtype: they are tiny and routing is sensitive to their values.
+    Anything narrower than 32 rows/columns (routers, shared-expert gates, in_proj_a/b) stays in
+    the checkpoint dtype: they are tiny and routing is sensitive to their values. The 32-row
+    shared-expert gate/up projections are quantized (their rows are still a multiple of the 8-row
+    qmv tile).
     """
     if not key.endswith(".weight") or tensor.ndim != 2:
         return False
