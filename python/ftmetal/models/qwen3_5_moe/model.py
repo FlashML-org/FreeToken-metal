@@ -148,8 +148,10 @@ class Qwen3_5MoeForCausalLM(BaseLLMModel):
             layer.mlp.fuse_gates()
         self._exact_head_enabled = False
         if self.config.tie_word_embeddings and read_env("FAST_LM_HEAD") == "1":
-            bits = int(read_env("LM_HEAD_BITS") or "4")
-            candidates = int(read_env("LM_HEAD_CANDIDATES") or "32")
+            bits_text = read_env("LM_HEAD_BITS")
+            bits = int(bits_text) if bits_text else None
+            candidates_text = read_env("LM_HEAD_CANDIDATES")
+            candidates = int(candidates_text) if candidates_text else None
             self._exact_head_enabled = self.model.embed_tokens.prepare_exact_lm_head(
                 bits=bits, candidates=candidates
             )
