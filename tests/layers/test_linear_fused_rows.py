@@ -124,3 +124,25 @@ def test_gates_of_two_schemes_stay_apart() -> None:
     gate = quantized_linear(rng, 16, Case(96, 16, 4, 4, 32))
     shared_gate = quantized_linear(rng, 1, Case(96, 16, 4, 8, 32))
     assert LinearMerged.fuse_rows([gate, shared_gate]) is None
+
+
+@pytest.mark.parametrize("tokens", [1, 4])
+def test_unquantized_fused_gates_route_as_the_gates_apart(tokens: int) -> None:
+    """Unquantized bf16 router and shared gates also fuse: the router's logits stay bit for bit,
+    the shared gate's logit equals the one-row product's to bf16 rounding."""
+    rng = np.random.default_rng(17 + tokens)
+    hidden, experts = 1024, 28
+    gate = Linear(hidden, experts, dtype=DTYPE)
+    shared_gate = Linear(hidden, 1, dtype=DTYPE)
+    gate["weight"] = mx.array(0.02 * rng.standard_normal((experts, hidden))).astype(DTYPE)
+    shared_gate["weight"] = mx.array(0.02 * rng.standard_normal((1, hidden))).astype(DTYPE)
+    x = mx.array(rng.standard_normal((tokens, hidden))).astype(DTYPE)
+    fused = LinearMerged.fuse_rows([gate, shared_gate])
+    assert fused is not None and fused["weight"].shape[0] % FUSED_ROW_TILE == 0
+    router, shared = fused.forward_split(x)
+    assert mx.array_equal(router, gate.forward(x)).item()
+    expected = shared_gate.forward(x)
+    if tokens == 1:
+        assert mx.allclose(shared, expected, atol=SHARED_GATE_TOLERANCE).item()
+    else:
+        assert mx.array_equal(shared, expected).item()

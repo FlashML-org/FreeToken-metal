@@ -24,6 +24,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Literal, NamedTuple, Protocol
 
 import mlx.core as mx
@@ -46,6 +47,14 @@ from ftmetal.layers.quantization.linear import scale_output
 # From this many (token, expert) pairs the expert-sorted path is at least as fast as the
 # unsorted one; measured on the M4 Pro at Qwen3.6-35B-A3B shapes (256 experts, top-8, 4-bit).
 SORT_MIN_PAIRS = 32
+
+
+@partial(mx.compile, shapeless=True)
+def _weighted_sum(y: mx.array, weights: mx.array) -> mx.array:
+    """Sum each pair's row of y [T, top_k, H] times its routing weight [T, top_k]: one fused
+    generation kernel for the unsorted path's multiply and reduction, the same values as
+    (y * weights[..., None]).sum(axis=-2)."""
+    return (y * weights[..., None]).sum(axis=-2)
 
 
 @dataclass(frozen=True)
@@ -260,7 +269,7 @@ class MoEMethod(ABC):
 
         y = self.glu(mx.expand_dims(x, (-2, -3)), project)
         weights = self.routing_weights(banks, topk_weights, topk_ids)
-        return (y.squeeze(-2) * weights[..., None]).sum(axis=-2)
+        return _weighted_sum(y.squeeze(-2), weights)
 
     def apply_sorted(
         self,

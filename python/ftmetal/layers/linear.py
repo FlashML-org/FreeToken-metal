@@ -19,7 +19,12 @@ import mlx.core as mx
 from ftmetal.kernel.gemm.affine.affine_qmv_rows import QMV_FAST_OUTPUT_TILE
 from ftmetal.layers.base import BaseOP
 from ftmetal.layers.quantization.config import QuantScheme
-from ftmetal.layers.quantization.linear import AffineLinearMethod, LinearConfig, linear_method
+from ftmetal.layers.quantization.linear import (
+    AffineLinearMethod,
+    LinearConfig,
+    UnquantizedLinearMethod,
+    linear_method,
+)
 
 # A row-fused LinearMerged pads its rows to a multiple of this: qmv_rows' and MLX's qmv_fast
 # output tile.
@@ -97,15 +102,31 @@ class LinearMerged(Linear):
     @classmethod
     def fuse_rows(cls, parts: Sequence[Linear]) -> LinearMerged | None:
         """One LinearMerged of the loaded parts' output rows in turn, then zero rows up to a
-        multiple of FUSED_ROW_TILE; None unless every part is affine in one scheme, without a
-        bias. A token runs the parts as one product (forward, then cut by forward_split);
-        several run each part's rows alone, as they ran apart."""
-        schemes = [
-            part.quant_method.scheme
-            for part in parts
-            if isinstance(part.quant_method, AffineLinearMethod) and "bias" not in part
-        ]
-        if len(schemes) != len(parts) or len(set(schemes)) != 1:
+        multiple of FUSED_ROW_TILE; None unless every part is affine in one scheme or every
+        part is unquantized in one dtype, without a bias. A token runs the parts as one product
+        (forward, then cut by forward_split); several run each affine part's rows alone, as
+        they ran apart."""
+        methods = [part.quant_method for part in parts if "bias" not in part]
+        if len(methods) != len(parts):
+            return None
+        affine = [isinstance(method, AffineLinearMethod) for method in methods]
+        if all(affine):
+            schemes = [method.scheme for method in methods]
+            if len(set(schemes)) != 1:
+                return None
+            weight_dtype = parts[0]["scales"].dtype
+            roles = ("weight", "scales", "biases")
+        elif not any(affine) and all(
+            isinstance(method, UnquantizedLinearMethod)
+            and method.cfg.out_dtype in (None, method.cfg.dtype)
+            for method in methods
+        ):
+            dtypes = [method.cfg.dtype for method in methods]
+            if len(set(dtypes)) != 1:
+                return None
+            weight_dtype = dtypes[0]
+            roles = ("weight",)
+        else:
             return None
         sizes = [part["weight"].shape[0] for part in parts]
         padding = -sum(sizes) % FUSED_ROW_TILE
@@ -114,11 +135,11 @@ class LinearMerged(Linear):
         fused = cls(
             parts[0].input_size,
             padded,
-            schemes=[schemes[0]] * len(padded),
+            schemes=[methods[0].scheme if all(affine) else None] * len(padded),
             part_names=tuple(f"rows{i}" for i in range(len(padded))),
-            dtype=parts[0]["scales"].dtype,
+            dtype=weight_dtype,
         )
-        for name in ("weight", "scales", "biases"):
+        for name in roles:
             arrays = [part[name] for part in parts]
             pad = mx.zeros((padding, arrays[0].shape[1]), arrays[0].dtype)
             fused[name] = mx.concatenate([*arrays, pad])
@@ -144,7 +165,11 @@ class LinearMerged(Linear):
         for size in self._output_sizes:
             bounds.append(bounds[-1] + size)
         parts = list(zip(bounds, bounds[1:]))
-        if self.is_row_fused and x.size // x.shape[-1] > 1:
+        if (
+            self.is_row_fused
+            and x.size // x.shape[-1] > 1
+            and isinstance(self.quant_method, AffineLinearMethod)
+        ):
             # Several tokens: each part's rows alone, as they ran apart.
             method = self.quant_method
             assert isinstance(method, AffineLinearMethod)
