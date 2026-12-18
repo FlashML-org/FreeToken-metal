@@ -38,6 +38,8 @@ from ftmetal.kernel.moe.gather_sorted import (
     gather_qmm_sorted_pair_codes,
 )
 from ftmetal.kernel.moe.moe_align import ExpertAlignment, moe_align, moe_combine
+from ftmetal.env import read_env
+from ftmetal.kernel.moe.unquantized.moe_bf16_decode import moe_bf16_decode
 from ftmetal.layers.activation import gelu_tanh_and_mul, silu_and_mul, softcap_silu_and_mul
 from ftmetal.layers.base import BaseOP
 from ftmetal.layers.quantization.config import AffineScheme, BankSpec, FpBlockScheme, QuantScheme
@@ -370,6 +372,43 @@ class MoEMethod(ABC):
 
 
 class UnquantizedMoEMethod(MoEMethod):
+    def apply_slots(
+        self,
+        banks: Mapping[str, mx.array],
+        x: mx.array,
+        topk_weights: mx.array,
+        topk_ids: mx.array,
+        slots: mx.array,
+    ) -> mx.array:
+        """One-token decode over resident bf16 banks runs the fused decode kernels: gate_up
+        GEMV with silu*up, then down GEMV with the routing-weighted sum, in two launches with no
+        index-preparation kernels. Every other shape and method runs the generic path."""
+        if (
+            read_env("MOE_BF16_DECODE") != "0"
+            and type(self) is UnquantizedMoEMethod
+            and self.cfg.activation == "silu"
+            and slots is topk_ids
+            and x.ndim == 2
+            and x.shape[0] == 1
+            and x.dtype == mx.bfloat16
+            and self.cfg.dtype == mx.bfloat16
+            and topk_ids.dtype == mx.int32
+            and topk_ids.shape == topk_weights.shape
+            and topk_ids.shape[0] == 1
+            and self.cfg.hidden % 256 == 0
+            and self.cfg.intermediate % 128 == 0
+            and set(banks) == {"gate_up_proj.weight", "down_proj.weight"}
+        ):
+            return moe_bf16_decode(
+                x,
+                banks["gate_up_proj.weight"],
+                banks["down_proj.weight"],
+                topk_weights,
+                topk_ids,
+                self.cfg.intermediate,
+            )
+        return super().apply_slots(banks, x, topk_weights, topk_ids, slots)
+
     def projection_layout(self, projection: str) -> dict[str, BankSpec]:
         input_size, output_size, _ = self.projections[projection]
         return {"weight": BankSpec((output_size, input_size), self.cfg.dtype)}
