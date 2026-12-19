@@ -23,10 +23,10 @@
 // buffer 11 holding each tile's count), and a query sees a listed key when the key's block bit
 // is set in its row of buffer 12 and the key is not past it.
 // MMA picks how the two GEMMs run: on 8x8 simdgroup matrices (P rounded to the input
-// type), or as MetalPerformancePrimitives matmul2d on cooperative tensors (P in fp32),
-// which uses the GPU's matrix units where it has them. Everything else is shared: a
-// lane's Q, S and O elements live in arrays and their (column, row) comes from the GEMM's
-// fragment layout.
+// type), or as MetalPerformancePrimitives matmul2d on cooperative tensors (P in fp32, read
+// from threadgroup memory), which uses the GPU's matrix units where it has them. Everything
+// else is shared: a lane's S and O elements live in arrays (Q in a QFragment) and their
+// (column, row) comes from the GEMM's fragment layout.
 // mha_prefill, grid (32 * NSG * num_tiles, HKV, 1): one pass, writes the output.
 // mha_prefill_partials, grid (32 * NSG * num_tiles, HKV, P): split-KV, each partition takes
 // an equal share of the tile's key blocks and writes its unnormalized [M, D] accumulator
@@ -110,9 +110,14 @@ using PVOp = matmul2d<PV_DESC, execution_simdgroup>;
 using QTile = decltype(QKOp().get_left_input_cooperative_tensor<T, T, float>());
 using KSlice = tensor<threadgroup T, extents<int, BK, DH>, tensor_inline>;
 using STile = decltype(QKOp().get_destination_cooperative_tensor<QTile, KSlice, float>());
-using PTile = decltype(PVOp().get_left_input_cooperative_tensor<float, T, float>());
+// P V reads P from the simdgroup's threadgroup scratch: on gen-17 GPUs (macOS 27) the S tile
+// converted by get_left_input_cooperative_tensor computes a wrong P V.
+using PSlice = tensor<threadgroup float, extents<int, BK, 8>, tensor_inline>;
 using VSlice = tensor<threadgroup T, extents<int, PV_N, BK>, tensor_inline>;
-using OTile = decltype(PVOp().get_destination_cooperative_tensor<PTile, VSlice, float>());
+using OTile = decltype(PVOp().get_destination_cooperative_tensor<PSlice, VSlice, float>());
+// Q stays in its cooperative tensor: on GPUs with matrix units the left operand is padded to
+// 16 rows, half its elements invalid, so its elements are not a lane's O_LANE Q values.
+using QFragment = QTile;
 
 // The (column, row) of a lane's i-th Q, S or O element in the cooperative tensors' layout,
 // O spanning DH / PV_N of them. Like the 8x8 layout, an 8-row tile gives each lane one row,
@@ -131,6 +136,9 @@ inline short2 element_coord(ushort, int i) {
 struct QTile;
 struct STile;
 struct OTile;
+struct QFragment {
+  T elements[O_LANE];
+};
 
 // The (column, row) of a lane's i-th Q, S or O element: pairs along a row of the 8x8
 // fragments, the fragments in column order.
@@ -154,22 +162,36 @@ inline float fragment_row_sum(float x) {
   return x + simd_shuffle_xor(x, 8);
 }
 
+// A lane's Q elements of its row, q_row pointing at the row's first column of the simdgroup.
+inline void load_q(thread QFragment& q, device const T* q_row, ushort lane) {
+#if MMA == MMA_MPP
+  for (int i = 0; i < q.get_capacity(); ++i) {
+    q[i] = q.is_valid_element(i) ? q_row[q.get_multidimensional_index(i)[0]] : T(0);
+  }
+#else
+  UNROLL for (int i = 0; i < O_LANE; i += 2) {
+    const Vec2 pair = *(const device Vec2*)(q_row + element_coord<QTile>(lane, i).x);
+    q.elements[i] = pair.x;
+    q.elements[i + 1] = pair.y;
+  }
+#endif
+}
+
 // s [8, BK] = q [8, DH] k_tg [DH, BK], k_tg pointing at the simdgroup's first column.
-inline void multiply_qk(thread const T* q, threadgroup const T* k_tg, thread float* s) {
+inline void multiply_qk(thread QFragment& q, threadgroup const T* k_tg, thread float* s) {
 #if MMA == MMA_MPP
   QKOp qk;
-  QTile q_tile;
   STile s_tile;
-  UNROLL for (int i = 0; i < O_LANE; ++i) q_tile[i] = q[i];
   UNROLL for (int i = 0; i < S_LANE; ++i) s_tile[i] = 0.0f;
   KSlice k_slice((threadgroup T*)k_tg, extents<int, BK, DH>(), array<int, 2>{1, LDK});
-  qk.run(q_tile, k_slice, s_tile);
+  qk.run(q, k_slice, s_tile);
   UNROLL for (int i = 0; i < S_LANE; ++i) s[i] = s_tile[i];
 #else
   UNROLL for (int i = 0; i < S_LANE; ++i) s[i] = 0.0f;
   UNROLL for (int d = 0; d < DH / 8; ++d) {
     simdgroup_matrix<T, 8, 8> q_mat;
-    reinterpret_cast<thread Vec2&>(q_mat.thread_elements()) = Vec2(q[2 * d], q[2 * d + 1]);
+    reinterpret_cast<thread Vec2&>(q_mat.thread_elements()) =
+        Vec2(q.elements[2 * d], q.elements[2 * d + 1]);
     UNROLL for (int k = 0; k < BK / 8; ++k) {
       simdgroup_matrix<T, 8, 8> k_mat;
       simdgroup_load(k_mat, k_tg + d * 8 * LDK + k * 8, LDK);
@@ -184,19 +206,24 @@ inline void multiply_qk(thread const T* q, threadgroup const T* k_tg, thread flo
 #endif
 }
 
-// o [8, DH] += p [8, BK] v_tg [BK, DH], v_tg pointing at the simdgroup's first column.
-inline void multiply_pv(thread const float* p, threadgroup const T* v_tg, thread float* o) {
+// o [8, DH] += p [8, BK] v_tg [BK, DH], v_tg pointing at the simdgroup's first column, p_tg
+// at the simdgroup's [8, BK] fp32 scratch (matmul2d only).
+inline void multiply_pv(
+    thread const float* p, threadgroup const T* v_tg, threadgroup float* p_tg, thread float* o) {
 #if MMA == MMA_MPP
   PVOp pv;
-  STile s_tile;
-  UNROLL for (int i = 0; i < S_LANE; ++i) s_tile[i] = p[i];
-  PTile p_tile = pv.get_left_input_cooperative_tensor<float, T, float>(s_tile);
+  UNROLL for (int i = 0; i < S_LANE; ++i) {
+    const short2 coord = element_coord<STile>(0, i);
+    p_tg[coord.y * BK + coord.x] = p[i];
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  PSlice p_slice(p_tg, extents<int, BK, 8>(), array<int, 2>{1, BK});
   UNROLL for (int n = 0; n < DH / PV_N; ++n) {
     OTile o_tile;
     UNROLL for (int i = 0; i < PV_N / 4; ++i) o_tile[i] = o[n * PV_N / 4 + i];
     VSlice v_slice(
         (threadgroup T*)v_tg + n * PV_N, extents<int, PV_N, BK>(), array<int, 2>{1, LDV});
-    pv.run(p_tile, v_slice, o_tile);
+    pv.run(p_slice, v_slice, o_tile);
     UNROLL for (int i = 0; i < PV_N / 4; ++i) o[n * PV_N / 4 + i] = o_tile[i];
   }
 #else
@@ -335,7 +362,8 @@ inline void mha_prefill_tile(
     uint lane,
     threadgroup T* k_tg,
     threadgroup T* v_tg,
-    threadgroup float2* s_tg) {
+    threadgroup float2* s_tg,
+    threadgroup float* p_tg) {
   const int4 tile = tiles[tile_index];
   const uint request = tile.x;
   const uint q_row0 = tile.y;
@@ -380,12 +408,8 @@ inline void mha_prefill_tile(
   const device float* bias_row =
       REL_BIAS ? rel_bias + ((size_t)(q_row0 + token) * HKV * G + head) * rel_extent : nullptr;
 
-  T q_lane[O_LANE];
-  UNROLL for (int i = 0; i < O_LANE; i += 2) {
-    const Vec2 pair = *(const device Vec2*)(q + q_offset + element_coord<QTile>(lane, i).x);
-    q_lane[i] = pair.x;
-    q_lane[i + 1] = pair.y;
-  }
+  QFragment q_lane;
+  load_q(q_lane, q + q_offset, lane);
 
   float m = -INFINITY;
   float l = 0.0f;
@@ -491,7 +515,7 @@ inline void mha_prefill_tile(
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }
       if (NPASS == 1 || pass == own_pass) {
-        multiply_pv(s, v_tg + column0 - pass * DP, o);
+        multiply_pv(s, v_tg + column0 - pass * DP, p_tg, o);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -536,10 +560,11 @@ inline void mha_prefill_tile(
     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup T kv_tg[KV_SHARED ? KV_SHARED_SIZE : K_SIZE + V_SIZE];
   threadgroup float2 s_tg[DS > 1 ? NSG * S_LANE / 2 * 32 : 1];
+  threadgroup float p_tg[MMA == MMA_MPP ? NSG * 8 * BK : 1];
   mha_prefill_tile<false>(
       q, k_cache, v_cache, page_table, tiles, BLOCK_ENDS, QSA_LISTS, TILE_SINKS, REL_BIAS_TABLE,
       out, nullptr, nullptr, max_pages, scale_log2e, tgpig.x, tgpig.y, 0, 1, sg, lane, kv_tg,
-      kv_tg + (KV_SHARED ? 0 : K_SIZE), s_tg);
+      kv_tg + (KV_SHARED ? 0 : K_SIZE), s_tg, p_tg + (MMA == MMA_MPP ? sg * 8 * BK : 0));
 }
 
 [[kernel, max_total_threads_per_threadgroup(NSG * 32)]] void mha_prefill_partials(
@@ -558,10 +583,11 @@ inline void mha_prefill_tile(
     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup T kv_tg[KV_SHARED ? KV_SHARED_SIZE : K_SIZE + V_SIZE];
   threadgroup float2 s_tg[DS > 1 ? NSG * S_LANE / 2 * 32 : 1];
+  threadgroup float p_tg[MMA == MMA_MPP ? NSG * 8 * BK : 1];
   mha_prefill_tile<true>(
       q, k_cache, v_cache, page_table, tiles, BLOCK_ENDS, QSA_LISTS, nullptr, REL_BIAS_TABLE,
       nullptr, part_acc, part_ml, max_pages, scale_log2e, tgpig.x, tgpig.y, tgpig.z, tptg.z, sg,
-      lane, kv_tg, kv_tg + (KV_SHARED ? 0 : K_SIZE), s_tg);
+      lane, kv_tg, kv_tg + (KV_SHARED ? 0 : K_SIZE), s_tg, p_tg + (MMA == MMA_MPP ? sg * 8 * BK : 0));
 }
 
 // Buffers: 0 part_acc, 1 part_ml (as above), 2 tiles, 3 out [num_tokens, HKV * G, D],
