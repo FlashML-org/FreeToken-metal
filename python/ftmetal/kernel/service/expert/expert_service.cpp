@@ -294,13 +294,17 @@ ExpertService::ExpertService(
   std::fill(mailbox_data_, mailbox_data_ + MAILBOX_WORDS, 0u);
   mailbox_word(MailboxWord::SpinLimit).store(MAILBOX_SPIN_LIMIT, std::memory_order_release);
   try {
+    // FTMETAL_EXPERT_PAGECACHE=1 lets reads fill the page cache, a reclaimable second level for
+    // experts the GPU cache evicted; read-ahead stays off either way.
+    const char* pagecache = std::getenv("FTMETAL_EXPERT_PAGECACHE");
+    int nocache = pagecache != nullptr && std::strcmp(pagecache, "1") == 0 ? 0 : 1;
     for (const std::string& file : files_) {
       int descriptor = open(file.c_str(), O_RDONLY | O_CLOEXEC);
       if (descriptor < 0) {
         throw std::runtime_error("ExpertService: opening " + file + ": " + error_text(errno));
       }
       file_descriptors_.push_back(descriptor);
-      if (fcntl(descriptor, F_NOCACHE, 1) != 0 || fcntl(descriptor, F_RDAHEAD, 0) != 0) {
+      if (fcntl(descriptor, F_NOCACHE, nocache) != 0 || fcntl(descriptor, F_RDAHEAD, 0) != 0) {
         throw std::runtime_error(
             "ExpertService: uncached reads of " + file + ": " + error_text(errno));
       }
