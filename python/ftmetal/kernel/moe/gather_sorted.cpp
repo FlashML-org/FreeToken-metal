@@ -17,6 +17,8 @@ namespace ftmetal {
 namespace {
 
 std::string gather_qmm_sorted_source;
+std::string gather_qmm_sorted_nax_source;
+std::string gather_qmm_sorted_pair_codes_nax_source;
 std::string gather_qmm_sorted_pair_codes_source;
 std::string fp_gather_qmm_sorted_source;
 std::string gather_mm_sorted_source;
@@ -35,6 +37,18 @@ struct Tiles {
 };
 const Tiles QMM_TILES = {16, 32, QMM_TILE_K, 1, 2};
 const Tiles MM_TILES = {16, 64, 16, 1, 2};
+// MLX's NAX rhs tiles (gather_qmm_rhs_nax): bm 32 below 64 rows per expert, else 64.
+Tiles nax_tiles(int rows, int num_experts) {
+  return {rows / num_experts < 64 ? 32 : 64, 64, 64, 2, 2};
+}
+
+// The matrix units multiply fp32 at tf32 precision, so MLX keeps fp32 off them (unless
+// MLX_ENABLE_TF32); the NAX kernels take bf16 and fp16 alone.
+void check_nax_dtype(const std::string& op_name, const mx::array& x) {
+  if (x.dtype() == mx::float32) {
+    throw std::invalid_argument("ftmetal " + op_name + ": x must be bfloat16 or float16");
+  }
+}
 
 // The (bits, group size) of each float block mode: the only ones MLX instantiates.
 const std::map<std::string, std::pair<int, int>> FP_BLOCK_SHAPES = {
@@ -166,7 +180,43 @@ mx::array gather_qmm_sorted(
       x, buffers, expert_offsets, expert_bytes, n, {kernel, n, group_size, bits}, s);
 }
 
-mx::array gather_qmm_sorted_pair_codes(
+void init_gather_sorted_nax_libraries(
+    const std::string& affine_source,
+    const std::string& affine_pair_codes_source) {
+  gather_qmm_sorted_nax_source = affine_source;
+  gather_qmm_sorted_pair_codes_nax_source = affine_pair_codes_source;
+}
+
+mx::array gather_qmm_sorted_nax(
+    const mx::array& x,
+    const mx::array& w,
+    const mx::array& scales,
+    const mx::array& biases,
+    const mx::array& expert_offsets,
+    const mx::array& expert_bytes,
+    int n,
+    int group_size,
+    int bits,
+    mx::StreamOrDevice s) {
+  check_affine_quantization("gather_qmm_sorted_nax", group_size, bits);
+  check_nax_dtype("gather_qmm_sorted_nax", x);
+  check_sorted_inputs("gather_qmm_sorted_nax", x, n, expert_offsets, expert_bytes, 3);
+  check_whole_groups("gather_qmm_sorted_nax", x, group_size, bits);
+  return gather_sorted(
+      x,
+      {w, scales, biases},
+      expert_offsets,
+      expert_bytes,
+      n,
+      {GatherSortedKernel::AffineNax, n, group_size, bits},
+      s);
+}
+
+namespace {
+
+mx::array pair_codes_sorted(
+    GatherSortedKernel kernel,
+    const std::string& op_name,
     const mx::array& x,
     const mx::array& w,
     const mx::array& codes,
@@ -178,12 +228,14 @@ mx::array gather_qmm_sorted_pair_codes(
     int bits,
     int code_bits,
     mx::StreamOrDevice s) {
-  const std::string op_name = "gather_qmm_sorted_pair_codes";
   check_affine_quantization(op_name, group_size, bits);
   if (code_bits < 1 || code_bits > MAX_PAIR_CODE_BITS) {
     throw std::invalid_argument(
         "ftmetal " + op_name + ": code_bits must be 1-" + std::to_string(MAX_PAIR_CODE_BITS) +
         ", not " + std::to_string(code_bits));
+  }
+  if (kernel == GatherSortedKernel::AffinePairCodesNax) {
+    check_nax_dtype(op_name, x);
   }
   check_sorted_inputs(op_name, x, n, expert_offsets, expert_bytes, 2);
   check_whole_groups(op_name, x, group_size, bits);
@@ -196,7 +248,65 @@ mx::array gather_qmm_sorted_pair_codes(
       expert_offsets,
       expert_bytes,
       n,
-      {GatherSortedKernel::AffinePairCodes, n, group_size, bits, code_bits},
+      {kernel, n, group_size, bits, code_bits},
+      s);
+}
+
+} // namespace
+
+mx::array gather_qmm_sorted_pair_codes(
+    const mx::array& x,
+    const mx::array& w,
+    const mx::array& codes,
+    const mx::array& pairs,
+    const mx::array& expert_offsets,
+    const mx::array& expert_bytes,
+    int n,
+    int group_size,
+    int bits,
+    int code_bits,
+    mx::StreamOrDevice s) {
+  return pair_codes_sorted(
+      GatherSortedKernel::AffinePairCodes,
+      "gather_qmm_sorted_pair_codes",
+      x,
+      w,
+      codes,
+      pairs,
+      expert_offsets,
+      expert_bytes,
+      n,
+      group_size,
+      bits,
+      code_bits,
+      s);
+}
+
+mx::array gather_qmm_sorted_pair_codes_nax(
+    const mx::array& x,
+    const mx::array& w,
+    const mx::array& codes,
+    const mx::array& pairs,
+    const mx::array& expert_offsets,
+    const mx::array& expert_bytes,
+    int n,
+    int group_size,
+    int bits,
+    int code_bits,
+    mx::StreamOrDevice s) {
+  return pair_codes_sorted(
+      GatherSortedKernel::AffinePairCodesNax,
+      "gather_qmm_sorted_pair_codes_nax",
+      x,
+      w,
+      codes,
+      pairs,
+      expert_offsets,
+      expert_bytes,
+      n,
+      group_size,
+      bits,
+      code_bits,
       s);
 }
 
@@ -251,10 +361,21 @@ void GatherSorted::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx
     source = &gather_qmm_sorted_source;
     kernel_name = "gather_qmm_sorted";
     tiles = QMM_TILES;
+  } else if (c.kernel == GatherSortedKernel::AffineNax) {
+    source = &gather_qmm_sorted_nax_source;
+    kernel_name = "gather_qmm_sorted_nax";
+    tiles = nax_tiles(M, num_experts);
   } else if (c.kernel == GatherSortedKernel::AffinePairCodes) {
     source = &gather_qmm_sorted_pair_codes_source;
     kernel_name = "gather_qmm_sorted_pair_codes";
     tiles = QMM_TILES;
+  } else if (c.kernel == GatherSortedKernel::AffinePairCodesNax) {
+    source = &gather_qmm_sorted_pair_codes_nax_source;
+    kernel_name = "gather_qmm_sorted_pair_codes_nax";
+    tiles = nax_tiles(M, num_experts);
+    // PairCodeBlockLoader reads within one group per K tile (MLX's loader has a
+    // specialization for groups narrower than the tile); the matrix-unit steps stay 32 wide.
+    tiles.bk = std::min(tiles.bk, c.group_size);
   } else if (c.kernel == GatherSortedKernel::Fp) {
     source = &fp_gather_qmm_sorted_source;
     kernel_name = "fp_gather_qmm_sorted";
@@ -268,8 +389,13 @@ void GatherSorted::eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx
   if (c.kernel != GatherSortedKernel::Unquantized) {
     library_name += "_gs_" + std::to_string(c.group_size) + "_b_" + std::to_string(c.bits);
   }
-  if (c.kernel == GatherSortedKernel::AffinePairCodes) {
+  if (c.kernel == GatherSortedKernel::AffinePairCodes ||
+      c.kernel == GatherSortedKernel::AffinePairCodesNax) {
     library_name += "_c_" + std::to_string(c.code_bits);
+  }
+  if (c.kernel == GatherSortedKernel::AffineNax ||
+      c.kernel == GatherSortedKernel::AffinePairCodesNax) {
+    library_name += "_bm_" + std::to_string(tiles.bm) + "_bk_" + std::to_string(tiles.bk);
   }
   bool align_N = (N % tiles.bn) == 0;
   bool align_K = (K % tiles.bk) == 0;

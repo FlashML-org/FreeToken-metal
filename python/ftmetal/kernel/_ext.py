@@ -70,6 +70,10 @@ _C.init_gather_sorted_libraries(
     metal_source(KERNEL_DIR / "moe" / "fp" / "fp_gather_qmm_sorted.metal"),
     metal_source(KERNEL_DIR / "moe" / "unquantized" / "gather_mm_sorted.metal"),
 )
+_C.init_gather_sorted_nax_libraries(
+    metal_source(KERNEL_DIR / "moe" / "affine" / "affine_gather_qmm_sorted_nax.metal"),
+    metal_source(KERNEL_DIR / "moe" / "affine" / "affine_gather_qmm_sorted_pair_codes_nax.metal"),
+)
 _C.init_sample_tokens_library(metal_source(KERNEL_DIR / "sample" / "sample_tokens.metal"))
 _C.init_moe_lookup_library(metal_source(KERNEL_DIR / "moe" / "moe_lookup.metal"))
 _C.init_affine_glu_pending_library(

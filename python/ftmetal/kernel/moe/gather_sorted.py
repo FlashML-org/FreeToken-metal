@@ -66,6 +66,26 @@ def gather_qmm_sorted(
     )
 
 
+def gather_qmm_sorted_nax(
+    x: mx.array,
+    w: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    expert_offsets: mx.array,
+    expert_bytes: mx.array,
+    *,
+    n: int,
+    group_size: int,
+    bits: int,
+) -> mx.array:
+    """gather_qmm_sorted in affine on the GPU matrix units of a NAX GPU (M5 class): MLX's
+    NAX rhs kernel (affine_gather_qmm_rhs_nax) with the same byte-offset reads and
+    logical-expert tile scan. NAX GPUs only."""
+    return _C.gather_qmm_sorted_nax(
+        x, w, scales, biases, expert_offsets, expert_bytes, n, group_size, bits
+    )
+
+
 def gather_qmm_sorted_pair_codes(
     x: mx.array,
     w: mx.array,
@@ -91,6 +111,26 @@ def gather_qmm_sorted_pair_codes(
     )
 
 
+def gather_qmm_sorted_pair_codes_nax(
+    x: mx.array,
+    w: mx.array,
+    codes: mx.array,
+    pairs: mx.array,
+    expert_offsets: mx.array,
+    expert_bytes: mx.array,
+    *,
+    n: int,
+    group_size: int,
+    bits: int,
+    code_bits: int,
+) -> mx.array:
+    """gather_qmm_sorted_pair_codes on the GPU matrix units of a NAX GPU (M5 class), as
+    gather_qmm_sorted_nax is gather_qmm_sorted's. NAX GPUs only."""
+    return _C.gather_qmm_sorted_pair_codes_nax(
+        x, w, codes, pairs, expert_offsets, expert_bytes, n, group_size, bits, code_bits
+    )
+
+
 def gather_mm_sorted(
     x: mx.array,
     w: mx.array,
@@ -112,5 +152,7 @@ __all__ = [
     "QuantMode",
     "gather_mm_sorted",
     "gather_qmm_sorted",
+    "gather_qmm_sorted_nax",
     "gather_qmm_sorted_pair_codes",
+    "gather_qmm_sorted_pair_codes_nax",
 ]

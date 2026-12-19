@@ -65,6 +65,38 @@ mx::array gather_qmm_sorted(
 // contiguous, the (scale, bias) of each code. Group size 32, 64 or 128, bits 2-6 or 8, code_bits
 // 1 to MAX_PAIR_CODE_BITS; the rest as gather_qmm_sorted's. Neither the codes nor the offsets
 // are checked.
+// gather_qmm_sorted in affine and gather_qmm_sorted_pair_codes on the GPU matrix units (NAX,
+// M5 class): MLX's NAX rhs kernel with the same byte-offset addressing and logical-expert tile
+// scan.
+void init_gather_sorted_nax_libraries(
+    const std::string& affine_source,
+    const std::string& affine_pair_codes_source);
+
+mx::array gather_qmm_sorted_nax(
+    const mx::array& x,
+    const mx::array& w,
+    const mx::array& scales,
+    const mx::array& biases,
+    const mx::array& expert_offsets,
+    const mx::array& expert_bytes,
+    int n,
+    int group_size,
+    int bits,
+    mx::StreamOrDevice s = {});
+
+mx::array gather_qmm_sorted_pair_codes_nax(
+    const mx::array& x,
+    const mx::array& w,
+    const mx::array& codes,
+    const mx::array& pairs,
+    const mx::array& expert_offsets,
+    const mx::array& expert_bytes,
+    int n,
+    int group_size,
+    int bits,
+    int code_bits,
+    mx::StreamOrDevice s = {});
+
 mx::array gather_qmm_sorted_pair_codes(
     const mx::array& x,
     const mx::array& w,
@@ -94,7 +126,14 @@ mx::array gather_mm_sorted(
 // whole tiles, as the float tile reads its last partial one past the row.
 constexpr int QMM_TILE_K = 32;
 
-enum class GatherSortedKernel { Affine, AffinePairCodes, Fp, Unquantized };
+enum class GatherSortedKernel {
+  Affine,
+  AffineNax,
+  AffinePairCodes,
+  AffinePairCodesNax,
+  Fp,
+  Unquantized
+};
 
 struct GatherSortedConfig {
   GatherSortedKernel kernel;
