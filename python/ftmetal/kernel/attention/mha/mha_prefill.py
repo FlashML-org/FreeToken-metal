@@ -124,10 +124,12 @@ def has_matrix_units() -> bool:
 
 @functools.cache
 def default_mma() -> MhaPrefillMma:
-    """FTMETAL_FPREFILL_MMA (simdgroup or mpp), else mpp where the GPU has matrix units."""
+    """FTMETAL_FPREFILL_MMA (simdgroup or mpp), else simdgroup. The mpp GEMMs computed wrong
+    attention for ~all rows on the M5 Pro (macOS 27.0) and the M6 (macOS 27.2.1), so they run
+    only on request."""
     value = read_env("FPREFILL_MMA")
     if value is None:
-        return "mpp" if has_matrix_units() else "simdgroup"
+        return "simdgroup"
     elif value == "simdgroup" or value == "mpp":
         return value
     else:
