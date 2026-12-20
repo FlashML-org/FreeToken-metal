@@ -135,18 +135,27 @@ def default_mma() -> MhaPrefillMma:
 
 
 def threadgroup_memory_bytes(
-    head_dim: int, block_k: int, head_split: int, itemsize: int, kv_shared: bool, num_passes: int
+    head_dim: int,
+    block_k: int,
+    head_split: int,
+    itemsize: int,
+    kv_shared: bool,
+    num_passes: int,
+    mma: MhaPrefillMma,
 ) -> int:
     """mha_prefill.metal's threadgroup arrays: K transposed [D / num_passes, BK] and V
     [BK, D / num_passes] with rows padded by 16 bytes (one buffer for both when kv_shared),
-    and with a head split each simdgroup's [8, BK] fp32 partial scores."""
+    with a head split each simdgroup's [8, BK] fp32 partial scores, and with matmul2d each
+    simdgroup's [8, BK] fp32 P."""
     columns = head_dim // num_passes
     key_bytes = columns * block_k * itemsize
     value_bytes = block_k * (columns + 16 // itemsize) * itemsize
     staged_bytes = max(key_bytes, value_bytes) if kv_shared else key_bytes + value_bytes
     num_simdgroups = THREADGROUP_ROWS // FRAGMENT_ROWS * head_split
-    score_bytes = num_simdgroups * FRAGMENT_ROWS * block_k * 4 if head_split > 1 else 0
-    return staged_bytes + score_bytes
+    tile_bytes = num_simdgroups * FRAGMENT_ROWS * block_k * 4
+    score_bytes = tile_bytes if head_split > 1 else 0
+    p_bytes = tile_bytes if mma == "mpp" else 0
+    return staged_bytes + score_bytes + p_bytes
 
 
 def staging_plan(head_dim: int, itemsize: int, mma: MhaPrefillMma) -> tuple[int, int, bool, int]:
@@ -164,7 +173,7 @@ def staging_plan(head_dim: int, itemsize: int, mma: MhaPrefillMma) -> tuple[int,
         ]
     for block_k, kv_shared, num_passes in options:
         staged = threadgroup_memory_bytes(
-            head_dim, block_k, head_split, itemsize, kv_shared, num_passes
+            head_dim, block_k, head_split, itemsize, kv_shared, num_passes, mma
         )
         if staged <= THREADGROUP_MEMORY_BYTES:
             return head_split, block_k, kv_shared, num_passes
