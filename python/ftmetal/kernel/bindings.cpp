@@ -603,6 +603,17 @@ NB_MODULE(_C, m) {
           nb::call_guard<nb::gil_scoped_release>(),
           "Wait for the layer's prefill buffer reads.")
       .def(
+          "refill",
+          &ftmetal::ExpertService::refill,
+          "plan"_a,
+          "group"_a,
+          "tail"_a = std::vector<int32_t>(),
+          "tail_from"_a = 0,
+          nb::call_guard<nb::gil_scoped_release>(),
+          "Decode refill: read each layer's absent planned experts (most likely first) in the "
+          "background into held slots, then tail's absent experts into the unused slots from "
+          "tail_from on; returns the reads submitted.")
+      .def(
           "stats",
           &ftmetal::ExpertService::stats,
           nb::call_guard<nb::gil_scoped_release>(),

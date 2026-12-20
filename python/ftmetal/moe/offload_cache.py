@@ -90,6 +90,14 @@ PREFILL_READS_AHEAD = 48
 # work is left after the reads, so the next layer's routing lands sooner and drops more of its
 # reads. A longer one's MoE outlasts its reads anyway. Only when each pair runs changes.
 RESIDENT_FIRST_TOKENS = 3072
+# Decode refill (FTMETAL_DECODE_REFILL=<experts per layer>, off by default): as a decode
+# follows a prefill (with an elastic pool, as the pool grows), each layer's experts most routed
+# by the prompt's last FTMETAL_DECODE_REFILL_TOKENS tokens, counts halving every quarter of them
+# and the last token's experts first, are read into slots in the background
+# (ExpertService.refill), this many ranks of every layer at a time, so the reply's first tokens
+# find them. Only speed changes.
+DECODE_REFILL_TOKENS = 256
+DECODE_REFILL_GROUP = 4
 
 
 class ResidentFirst(NamedTuple):
@@ -311,6 +319,14 @@ class OffloadMoeCache:
         # Each layer's router, predicting its routing from an input (set_routers); none: the
         # read-ahead goes by routed rate alone.
         self.routers: dict[int, Callable[[mx.array], mx.array]] = {}
+        # Decode refill: experts per layer (0: off), the prompt tail it weighs, and each
+        # layer's routing int32 [tokens, top_k] of that tail so far.
+        self.refill_experts = int(read_env("DECODE_REFILL") or 0)
+        self.refill_tokens = int(read_env("DECODE_REFILL_TOKENS") or DECODE_REFILL_TOKENS)
+        self.refill_routing: dict[int, np.ndarray] = {}
+        # Elastic with refill: the grow's warm order, read by the refill after its plan instead
+        # of by the warm fill's thread.
+        self.warm_tail: list[int] = []
 
     @property
     def nbytes(self) -> int:
@@ -414,10 +430,14 @@ class OffloadMoeCache:
 
     def start_warm_fill(self) -> int:
         """Elastic, after a grow: read the last prefill's most routed absent experts into the
-        decode-only slots in the background; returns how many."""
+        decode-only slots in the background; returns how many. With a decode refill planned,
+        the refill reads them instead, after its own plan (start_refill)."""
         elastic = self.elastic
         assert elastic is not None and self.is_decode_pool
         flat_ids = elastic.warm_order(self.prefill_counts, np.array(self.slot_of))
+        if self.refill_experts and self.refill_routing:
+            self.warm_tail = flat_ids
+            return len(flat_ids)
         if flat_ids:
             self.service.warm_fill(
                 flat_ids, 0, elastic.prefill.num_slots, self.step, elastic.settings.warm_reads
@@ -446,6 +466,9 @@ class OffloadMoeCache:
             # back to recency.
             self.service.reset_scores()
         if batch.is_decode:
+            # Elastic: the refill waits for the grow, so a short reply's misses read alone.
+            if self.refill_routing and (self.elastic is None or self.is_decode_pool):
+                self.start_refill()
             self.begin_lookups("decode", batch.size)
         elif self.prefill_overlap and (
             batch.num_tokens >= self.prefill_overlap_min_tokens
@@ -595,6 +618,12 @@ class OffloadMoeCache:
         id by default."""
         step = layer_id if step is None else step
         ids = np.array(topk_ids)
+        if self.refill_experts:
+            tail = ids[: self.prefill_tokens][-self.refill_tokens :]
+            previous = self.refill_routing.get(layer_id)
+            if previous is not None and tail.shape[0] < self.refill_tokens:
+                tail = np.concatenate([previous, tail])[-self.refill_tokens :]
+            self.refill_routing[layer_id] = tail
         routed = np.unique(ids)
         if self.elastic is not None:
             if step == 0 or self.prefill_counts is None:
@@ -646,7 +675,38 @@ class OffloadMoeCache:
     def fill_initial(self) -> None:
         """Fill every pool with its layers' most routed experts (the lowest-numbered without a
         hot-expert table)."""
+        self.refill_routing = {}
+        self.warm_tail = []
         self.service.fill_initial(initial_experts(self.fill_layout, self.expert_counts))
+
+    def start_refill(self) -> None:
+        """The first decode after an overlap prefill: plan each layer's refill from its prompt
+        tail's routing and start its reads (DECODE_REFILL_TOKENS)."""
+        routing, self.refill_routing = self.refill_routing, {}
+        tail, self.warm_tail = self.warm_tail, []
+        half_life = max(1.0, self.refill_tokens / 4)
+        plan: list[list[int]] = [[] for _ in range(self.num_layers)]
+        for layer_id, ids in routing.items():
+            if ids.size == 0:
+                continue
+            age = np.arange(ids.shape[0] - 1, -1, -1)
+            weights = np.repeat(0.5 ** (age / half_life), ids.shape[1])
+            score = np.bincount(ids.ravel(), weights=weights, minlength=self.num_experts)
+            # The last prompt token's experts lead.
+            score[ids[-1]] += score.sum()
+            order = np.argsort(-score, kind="stable")[: self.refill_experts]
+            plan[layer_id] = order[score[order] > 0].tolist()
+        # The prefill's MoE may still read the slots the refill takes: its command buffers end
+        # first. The decode is not submitted yet, so no lookup runs meanwhile.
+        mx.synchronize()
+        if tail:
+            # Elastic grow: the plan takes victims first (the new empty slots lead the victim
+            # order), then the warm order's other absent experts fill the decode-only slots
+            # left, evicting nothing. Every read is mapped only inside a lookup's serve.
+            assert self.elastic is not None
+            self.service.refill(plan, DECODE_REFILL_GROUP, tail, self.elastic.prefill.num_slots)
+        else:
+            self.service.refill(plan, DECODE_REFILL_GROUP)
 
     def ensure_experts(self, layer_id: int, expert_ids: list[int], step: int) -> list[int]:
         """The slot of each of the layer's distinct experts at step (from 1); the misses are

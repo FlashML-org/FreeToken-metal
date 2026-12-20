@@ -701,7 +701,8 @@ class Engine:
             f"(sync {(synced - started) * 1e3:.1f}, map {(mapped - synced) * 1e3:.1f}, rebind "
             f"{(rebound - mapped) * 1e3:.1f} ms; map: free {freed * 1e3:.1f}, advise "
             f"{advised * 1e3:.1f}, create {created * 1e3:.1f}, attach {attached * 1e3:.1f} ms; "
-            f"{moved} graph bindings moved, {warm} experts to warm)"
+            f"{moved} graph bindings moved, {warm} experts to warm"
+            f"{' by the refill' if cache.warm_tail else ''})"
         )
 
     def warmup_encoder(self, mm_processor: MMProcessor) -> None:

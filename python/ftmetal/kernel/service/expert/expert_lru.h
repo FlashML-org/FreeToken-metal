@@ -112,10 +112,22 @@ class SlotLru {
   // Map flat_id into the held slot its row was read into, used at step; false (the slot left
   // held) when the expert became resident meanwhile.
   bool place_held(int32_t slot, int32_t flat_id, uint32_t step);
+  int32_t num_pools() const {
+    return static_cast<int32_t>(pool_bounds_.size()) - 1;
+  }
+  bool is_resident(int32_t flat_id) const {
+    return slot_of_data_[flat_id] >= 0;
+  }
 
   // LRFU (lrfu_half_life > 0): forget the use counts, each slot scoring as if used once at its
   // last use (LRU's order until it is used again).
   void reset_scores();
+
+  // Decode refill (ExpertService::refill): up to count slots of the pool in use in victim order,
+  // skipping held slots and those holding a flat id marked in is_protected; each is emptied
+  // and held until place_held. Only while no step runs.
+  std::vector<int32_t>
+  take_victims(int32_t pool, int64_t count, const std::vector<uint8_t>& is_protected);
 
  private:
   // Victim order: least recently used first, then a free slot (flat id -1), then the lowest
