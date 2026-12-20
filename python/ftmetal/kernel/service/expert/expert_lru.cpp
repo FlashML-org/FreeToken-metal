@@ -263,6 +263,49 @@ void SlotLru::move_load(int32_t from, int32_t to) {
   is_held_[from] = 1;
 }
 
+std::vector<int32_t>
+SlotLru::take_victims(int32_t pool, int64_t count, const std::vector<uint8_t>& is_protected) {
+  candidates_.clear();
+  for (int32_t slot = pool_bounds_[pool]; slot < pool_bounds_[pool + 1]; ++slot) {
+    int32_t flat_id = id_of_slot_[slot];
+    if (!is_held_[slot] && (flat_id < 0 || !is_protected[flat_id])) {
+      candidates_.push_back({last_use_data_[slot], flat_id, slot});
+    }
+  }
+  auto victims_end =
+      candidates_.begin() + std::min<int64_t>(count, static_cast<int64_t>(candidates_.size()));
+  std::partial_sort(
+      candidates_.begin(),
+      victims_end,
+      candidates_.end(),
+      [this](const Candidate& a, const Candidate& b) { return is_victim_before(a, b); });
+  std::vector<int32_t> slots;
+  for (auto victim = candidates_.begin(); victim != victims_end; ++victim) {
+    if (victim->flat_id >= 0) {
+      slot_of_data_[victim->flat_id] = -1;
+    }
+    id_of_slot_[victim->slot] = -1;
+    last_use_data_[victim->slot] = 0;
+    is_held_[victim->slot] = 1;
+    slots.push_back(victim->slot);
+  }
+  return slots;
+}
+
+void SlotLru::place_held(int32_t slot, int32_t flat_id, uint32_t step) {
+  if (!is_held_[slot] || id_of_slot_[slot] >= 0) {
+    throw std::logic_error("SlotLru.place_held: slot " + std::to_string(slot) + " is not held");
+  }
+  is_held_[slot] = 0;
+  if (slot_of_data_[flat_id] >= 0) {
+    return;
+  }
+  id_of_slot_[slot] = flat_id;
+  slot_of_data_[flat_id] = slot;
+  last_use_data_[slot] = step;
+  score_load(slot, step);
+}
+
 void SlotLru::reset_scores() {
   if (half_life_ == 0) {
     return;

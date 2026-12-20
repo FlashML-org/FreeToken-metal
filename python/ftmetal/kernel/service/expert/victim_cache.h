@@ -78,6 +78,10 @@ class VictimCache {
   // Volatile again, after a copy.
   void unpin(int32_t entry);
 
+  bool holds(int32_t flat_id) const {
+    return entry_of_[flat_id] != NO_ENTRY;
+  }
+
   // A pinned entry to store flat_id in, its pool's most recently used: a free one, else the
   // least recently used unpinned one, whose expert it forgets; NO_ENTRY when there is none.
   int32_t claim(int32_t flat_id);
