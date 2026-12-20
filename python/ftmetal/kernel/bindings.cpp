@@ -328,6 +328,34 @@ NB_MODULE(_C, m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       "activation(gate) * up of a MoE layer's routed gate_up rows, the pending pairs' computed once the CPU answered moe_lookup_issue's request; returns (act, slots, mailbox).");
+  m.def(
+      "affine_glu_pending_split",
+      &ftmetal::affine_glu_pending_split,
+      "x"_a,
+      "w"_a,
+      "scales_or_codes"_a,
+      "biases_or_pairs"_a,
+      "w_ext"_a,
+      "scales_or_codes_ext"_a,
+      "biases_or_pairs_ext"_a,
+      "gate_up_resident"_a,
+      "slots"_a,
+      "issued"_a,
+      "slot_of"_a,
+      "mailbox"_a,
+      "after"_a,
+      "layer_id"_a,
+      "slot_base"_a,
+      "num_experts"_a,
+      "group_size"_a,
+      "bits"_a,
+      "code_bits"_a,
+      "is_fast"_a,
+      "activation"_a,
+      "split_slot"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      "affine_glu_pending over elastic split banks: slots from split_slot on in the *_ext banks.");
 
   nb::class_<ftmetal::SlotLru>(m, "SlotLru")
       .def(
@@ -405,7 +433,10 @@ NB_MODULE(_C, m) {
       .def_ro("victim_copy_ns", &ftmetal::ExpertServiceStats::victim_copy_ns)
       .def_ro("victim_entries", &ftmetal::ExpertServiceStats::victim_entries)
       .def_ro("victim_bytes", &ftmetal::ExpertServiceStats::victim_bytes)
-      .def_ro("victim_locked_bytes", &ftmetal::ExpertServiceStats::victim_locked_bytes);
+      .def_ro("victim_locked_bytes", &ftmetal::ExpertServiceStats::victim_locked_bytes)
+      .def_ro("warm_placed", &ftmetal::ExpertServiceStats::warm_placed)
+      .def_ro("warm_discarded", &ftmetal::ExpertServiceStats::warm_discarded)
+      .def_ro("warm_bytes_read", &ftmetal::ExpertServiceStats::warm_bytes_read);
 
   using Int64Table3 = nb::ndarray<const int64_t, nb::ndim<3>, nb::c_contig, nb::device::cpu>;
   using Int64Table4 = nb::ndarray<const int64_t, nb::ndim<4>, nb::c_contig, nb::device::cpu>;
@@ -436,7 +467,8 @@ NB_MODULE(_C, m) {
              ftmetal::VictimMemory victim_memory,
              std::vector<int32_t> pool_spares,
              double lrfu_half_life,
-             int64_t ssd_keepalive_us) {
+             int64_t ssd_keepalive_us,
+             std::vector<int64_t> bank_bytes) {
             if (segments.shape(0) != static_cast<size_t>(num_layers) || segments.shape(2) != 3) {
               throw std::invalid_argument(
                   "ExpertService: segments must be int64 [num_layers, n, 3]");
@@ -489,7 +521,8 @@ NB_MODULE(_C, m) {
                 victim_memory,
                 std::move(pool_spares),
                 lrfu_half_life,
-                ssd_keepalive_us);
+                ssd_keepalive_us,
+                std::move(bank_bytes));
           },
           "num_layers"_a,
           "num_experts"_a,
@@ -515,6 +548,7 @@ NB_MODULE(_C, m) {
           "pool_spares"_a = std::vector<int32_t>(),
           "lrfu_half_life"_a = 0.0,
           "ssd_keepalive_us"_a = 0,
+          "bank_bytes"_a = std::vector<int64_t>(),
           "The slot cache's LRU, IO threads, victim cache, lookup coordinator and watchdog.")
       .def(
           "reset_scores",
@@ -586,6 +620,32 @@ NB_MODULE(_C, m) {
           &ftmetal::ExpertService::shutdown,
           nb::call_guard<nb::gil_scoped_release>(),
           "Answer a waiting lookup with SHUTDOWN, refuse later ones and stop the threads.")
+      .def(
+          "set_banks",
+          &ftmetal::ExpertService::set_banks,
+          "banks"_a,
+          "bank_bytes"_a = std::vector<int64_t>(),
+          nb::call_guard<nb::gil_scoped_release>(),
+          "Elastic pools: the same banks as arrays of another length, covering the slots in use\n"
+          "(or with bank_bytes, each bank's slot bytes past its array).")
+      .def(
+          "set_pool_end",
+          &ftmetal::ExpertService::set_pool_end,
+          "pool"_a,
+          "end"_a,
+          nb::call_guard<nb::gil_scoped_release>(),
+          "Elastic pools: the pool's slots in use end at end.")
+      .def(
+          "warm_fill",
+          &ftmetal::ExpertService::warm_fill,
+          "flat_ids"_a,
+          "pool"_a,
+          "from_slot"_a,
+          "step"_a,
+          "max_in_flight"_a,
+          nb::call_guard<nb::gil_scoped_release>(),
+          "Elastic pools: read flat_ids into the pool's unused slots from from_slot on, in the "
+          "background, behind every miss.")
       .def(
           "purge_victim_cache",
           &ftmetal::ExpertService::purge_victim_cache,

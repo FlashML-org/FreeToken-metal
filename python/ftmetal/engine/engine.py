@@ -33,6 +33,7 @@ from ftmetal.attention import (
     create_attention_backend,
 )
 from ftmetal.attention.base import AttnType, BaseAttnBackend
+from ftmetal.command_graph import _C as graph_C
 from ftmetal.context import Context, set_global_ctx
 from ftmetal.core import Batch, Req, SamplingParams
 from ftmetal.engine.cache_budget import (
@@ -77,6 +78,7 @@ from ftmetal.models.register import (
     model_weight_rules,
     read_checkpoint,
 )
+from ftmetal.moe.elastic import DECODE_RESERVE_TOKENS, ElasticBanks, elastic_settings
 from ftmetal.moe.offload_cache import STAGING_BYTES, OffloadMoeCache
 from ftmetal.moe.pack import ExpertPack, StalePack, use_pack
 from ftmetal.moe.pair_codes import coded_layout
@@ -376,6 +378,8 @@ class Engine:
 
         expert_counts: np.ndarray | None = None
         slot_layout: SlotLayout | None = None
+        elastic: ElasticBanks | None = None
+        decode_activations = 0
         cache_size = 0
         experts_bytes = 0
         victim_bytes = 0
@@ -438,6 +442,71 @@ class Engine:
                 layer_order=model_config.moe_layer_order,
             )
             slot_layout = plan_slots(cache_size)
+            settings = elastic_settings()
+            if settings is not None:
+                # The slots the planner fits beside a DECODE_RESERVE_TOKENS chunk's activations:
+                # what decode may take back from a wider chunk's.
+                decode_activations = activation_reserve_bytes(
+                    min(DECODE_RESERVE_TOKENS, config.max_extend_tokens),
+                    model_config.num_qo_heads,
+                    in_flight_steps,
+                    model_config.prefill_activation_bytes,
+                )
+                most = resolve_moe_cache_size(
+                    0,
+                    report=BudgetReport(
+                        budget=budget,
+                        weights=self.weights_bytes,
+                        activations=decode_activations,
+                        graphs=graph_reserve,
+                        costs=costs,
+                        encoder=encoder_reserve,
+                    ),
+                    reserve_pages=kv_reserve_pages(
+                        config.reserved_context_tokens, config.page_size
+                    ),
+                    bank_bytes=lambda num_slots: sum(plan_slots(num_slots).bank_bytes.values()),
+                    staging_bytes=STAGING_BYTES,
+                    num_layers=len(moe_layers),
+                    num_experts=model_config.num_experts,
+                    top_k=model_config.num_experts_per_tok,
+                    total_experts=total_experts,
+                    prefill_overlap=prefill_overlap,
+                    buffer_placement=config.moe_prefill_buffer,
+                    layer_order=model_config.moe_layer_order,
+                )
+                decode_slots = most if settings.slots is None else settings.slots
+                if decode_slots > most:
+                    raise ValueError(
+                        f"FTMETAL_DECODE_SLOTS={decode_slots} exceeds the {most} slots the "
+                        f"budget holds beside a {DECODE_RESERVE_TOKENS}-token chunk"
+                    )
+                if not prefill_overlap or config.moe_victim_cache_gib != 0:
+                    raise ValueError(
+                        "FTMETAL_DECODE_SLOTS needs prefill overlap and no victim cache"
+                    )
+                if settings.split and not config.moe_split_lookup:
+                    raise ValueError(
+                        "FTMETAL_DECODE_SPLIT needs the split-lookup decode kernels "
+                        "(FTMETAL_MOE_SPLIT_LOOKUP=1)"
+                    )
+                if decode_slots <= cache_size:
+                    logger.info(
+                        f"MoE offload: FTMETAL_DECODE_SLOTS={decode_slots} is not above the "
+                        f"{cache_size} prefill slots; one pool"
+                    )
+                else:
+                    elastic = ElasticBanks(slot_layout, plan_slots(decode_slots), settings)
+                    extra = sum(elastic.decode.bank_bytes.values()) - sum(
+                        slot_layout.bank_bytes.values()
+                    )
+                    logger.info(
+                        f"MoE offload: elastic pool, {cache_size} slots in prefill, "
+                        f"{decode_slots} in decode (budget max {most}, +{extra / GIB:.2f} GiB "
+                        f"after prefill), warm fill {'on' if settings.warm else 'off'}, grow after "
+                        f"{settings.grow_after} decode tokens"
+                        + (", split banks" if settings.split else "")
+                    )
             experts_bytes = sum(slot_layout.bank_bytes.values()) + STAGING_BYTES
             overlap_note = (
                 f"prefills of {config.moe_prefill_overlap_min_tokens} tokens or more read "
@@ -475,6 +544,18 @@ class Engine:
                 config.num_token_override is not None or config.max_seq_len_override is not None
             ),
         )
+        if elastic is not None:
+            # Decode holds the KV pages beside its slots once the wide chunk's activations go.
+            decode_report = dataclasses.replace(
+                report,
+                activations=decode_activations,
+                experts=sum(elastic.decode.bank_bytes.values()) + STAGING_BYTES,
+            )
+            if not decode_report.holds_pages(self.num_pages):
+                raise ValueError(
+                    f"FTMETAL_DECODE_SLOTS={elastic.decode.num_slots} and {self.num_pages} KV "
+                    f"pages exceed the memory budget; set --num-token or fewer decode slots"
+                )
         self.pools = create_pools(specs, config, self.num_pages)
 
         num_tokens = self.num_pages * config.page_size
@@ -521,6 +602,7 @@ class Engine:
                 victim_memory=config.moe_victim_memory,
                 cache_policy=config.moe_cache_policy,
                 ssd_keepalive_us=config.moe_ssd_keepalive_us,
+                elastic=elastic,
             )
             self.moe_offload_cache.set_routers(offload_routers(self.model))
             pool_slots = [pool.num_slots for pool in slot_layout.pools]
@@ -580,6 +662,47 @@ class Engine:
         )
         if self.mm_processor is not None:
             self.warmup_encoder(self.mm_processor)
+        # The graphs were captured on the banks' decode mapping; each pool change rebinds them.
+        self.graph_bank_buffers: list[int] = []
+        if elastic is not None:
+            cache = self.moe_offload_cache
+            assert cache is not None
+            self.graph_bank_buffers = [graph_C.buffer_address(bank) for bank in cache.bound_banks()]
+            self.set_expert_phase(decode=False)
+
+    def set_expert_phase(self, decode: bool) -> None:
+        """Elastic offload cache: its decode slots before a decode batch, its prefill slots
+        before a prefill batch."""
+        cache = self.moe_offload_cache
+        if cache is None or cache.elastic is None or cache.is_decode_pool == decode:
+            return
+        started = time.perf_counter()
+        # Nothing may still read the old mapping, nor a prefill buffer a shrink drops.
+        mx.synchronize()
+        if decode:
+            mx.clear_cache()
+        synced = time.perf_counter()
+        freed, advised, created, attached = cache.set_decode_pool(decode)
+        mapped = time.perf_counter()
+        # A decode replays its graphs on either mapping: its lookups only take slots below the
+        # pool's end, which the prefill mapping holds.
+        banks = cache.bound_banks()
+        moved = 0
+        for graph in self.graph_runner.graphs.values():
+            moved += graph_C.rebind_external(graph, self.graph_bank_buffers, banks)
+        if self.graph_runner.graphs and moved == 0:
+            raise RuntimeError("elastic pool: the decode graphs bind no expert bank")
+        self.graph_bank_buffers = [graph_C.buffer_address(bank) for bank in banks]
+        rebound = time.perf_counter()
+        warm = cache.start_warm_fill() if decode else 0
+        elapsed = time.perf_counter() - started
+        logger.info(
+            f"MoE offload: elastic pool -> {cache.cache_size} slots in {elapsed * 1e3:.1f} ms "
+            f"(sync {(synced - started) * 1e3:.1f}, map {(mapped - synced) * 1e3:.1f}, rebind "
+            f"{(rebound - mapped) * 1e3:.1f} ms; map: free {freed * 1e3:.1f}, advise "
+            f"{advised * 1e3:.1f}, create {created * 1e3:.1f}, attach {attached * 1e3:.1f} ms; "
+            f"{moved} graph bindings moved, {warm} experts to warm)"
+        )
 
     def warmup_encoder(self, mm_processor: MMProcessor) -> None:
         """Encode the processor's dummy items once, so the first image pays no kernel

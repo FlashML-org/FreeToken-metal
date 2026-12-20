@@ -34,6 +34,7 @@ nanobind_add_module(
   NOMINSIZE
   NB_DOMAIN
   mlx
+  ${CMAKE_CURRENT_LIST_DIR}/bank_region.mm
   ${CMAKE_CURRENT_LIST_DIR}/bindings.cpp
   ${CMAKE_CURRENT_LIST_DIR}/command_graph.mm)
 

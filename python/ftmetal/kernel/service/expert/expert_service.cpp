@@ -28,6 +28,27 @@ void wait_for(const ReadBatch& batch) {
   }
 }
 
+// Each bank's slot bytes: its array's when none are given, else at least the array's.
+std::vector<int64_t> checked_bank_bytes(
+    const std::vector<mx::array>& banks,
+    std::vector<int64_t> bank_bytes) {
+  if (bank_bytes.empty()) {
+    for (const mx::array& bank : banks) {
+      bank_bytes.push_back(static_cast<int64_t>(bank.nbytes()));
+    }
+    return bank_bytes;
+  }
+  if (bank_bytes.size() != banks.size()) {
+    throw std::invalid_argument("ExpertService: one bank_bytes per bank");
+  }
+  for (size_t b = 0; b < banks.size(); ++b) {
+    if (bank_bytes[b] < static_cast<int64_t>(banks[b].nbytes())) {
+      throw std::invalid_argument("ExpertService: a bank_bytes is shorter than its bank");
+    }
+  }
+  return bank_bytes;
+}
+
 int64_t nanoseconds_since(std::chrono::steady_clock::time_point started) {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now() - started)
@@ -66,7 +87,8 @@ ExpertService::ExpertService(
     VictimMemory victim_memory,
     std::vector<int32_t> pool_spares,
     double lrfu_half_life,
-    int64_t ssd_keepalive_us)
+    int64_t ssd_keepalive_us,
+    std::vector<int64_t> bank_bytes)
     : lru_(
           num_layers,
           num_experts,
@@ -93,6 +115,7 @@ ExpertService::ExpertService(
       stall_timeout_(
           std::chrono::duration_cast<std::chrono::nanoseconds>(
               std::chrono::duration<double>(stall_timeout_s))) {
+  warm_batch_.is_warm = true;
   if (io_threads < 1) {
     throw std::invalid_argument("ExpertService: io_threads must be positive");
   }
@@ -128,6 +151,7 @@ ExpertService::ExpertService(
       throw std::invalid_argument("ExpertService: the prefill buffers outgrow a bank");
     }
   }
+  bank_bytes_ = checked_bank_bytes(banks_, std::move(bank_bytes));
   // Every slot of a layer's pool, and a whole layer in each prefill buffer, inside the bank.
   for (int layer_id = 0; layer_id < num_layers; ++layer_id) {
     int32_t pool = layer_pools[layer_id];
@@ -135,7 +159,7 @@ ExpertService::ExpertService(
       int64_t offset = destinations_[2 * (layer_id * num_banks + b)];
       int64_t row = destinations_[2 * (layer_id * num_banks + b) + 1];
       if (row < 1 || offset + pool_bounds[pool] * row < 0 ||
-          offset + pool_bounds[pool + 1] * row > static_cast<int64_t>(banks_[b].nbytes()) ||
+          offset + pool_bounds[pool + 1] * row > bank_bytes_[b] ||
           buffer_size * row > buffer_bytes_[b]) {
         throw std::invalid_argument(
             "ExpertService: layer " + std::to_string(layer_id) + "'s rows of bank " +
@@ -390,6 +414,8 @@ void ExpertService::keep_ssd_awake(int64_t interval_us) {
 
 void ExpertService::shutdown() {
   std::call_once(shutdown_once_, [this] {
+    // Its reads need the IO threads stopped below.
+    stop_warm_fill();
     {
       std::lock_guard<std::mutex> lock(keepalive_mutex_);
       is_stopping_keepalive_.store(true, std::memory_order_release);
@@ -569,7 +595,8 @@ void ExpertService::enqueue(ReadBatch& batch, std::vector<ReadTask> tasks) {
   batch.remaining.fetch_add(static_cast<int64_t>(tasks.size()), std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
-    queue_.insert(queue_.end(), tasks.begin(), tasks.end());
+    auto& queue = batch.is_warm ? warm_queue_ : queue_;
+    queue.insert(queue.end(), tasks.begin(), tasks.end());
   }
   queue_ready_.notify_all();
 }
@@ -612,19 +639,34 @@ void ExpertService::work(int thread_index) {
   uint8_t* staging = staging_[thread_index].get();
   for (;;) {
     ReadTask task;
+    bool is_warm = false;
     {
       std::unique_lock<std::mutex> lock(queue_mutex_);
-      queue_ready_.wait(lock, [this] { return is_stopping_ || (!is_paused_ && !queue_.empty()); });
+      queue_ready_.wait(lock, [this] {
+        return is_stopping_ ||
+            (!is_paused_ &&
+             (!queue_.empty() || (!warm_queue_.empty() && warm_in_flight_ < warm_limit_)));
+      });
       if (is_stopping_) {
         return;
       }
-      task = queue_.front();
-      queue_.pop_front();
+      is_warm = queue_.empty();
+      auto& queue = is_warm ? warm_queue_ : queue_;
+      task = queue.front();
+      queue.pop_front();
+      warm_in_flight_ += is_warm;
     }
     if (task.entry != nullptr) {
       copy_entry(task.entry, task.batch->layer_id, task.batch->buffer, task.index, task.is_store);
     } else {
       read(task, staging);
+    }
+    if (is_warm) {
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        --warm_in_flight_;
+      }
+      queue_ready_.notify_all();
     }
     task.batch->remaining.fetch_sub(1, std::memory_order_release);
   }
@@ -708,7 +750,7 @@ uint8_t* ExpertService::expert_row(
 }
 
 uint8_t* ExpertService::bank_row(int layer_id, int64_t bank, int buffer, int64_t index) const {
-  size_t destination = 2 * (layer_id * banks_.size() + bank);
+  size_t destination = 2 * (layer_id * bank_data_.size() + bank);
   int64_t row_zero = buffer < 0 ? destinations_[destination] : buffer * buffer_bytes_[bank];
   return bank_data_[bank] + row_zero + index * destinations_[destination + 1];
 }
@@ -720,8 +762,8 @@ void ExpertService::copy_entry(
     int32_t index,
     bool is_store) {
   auto started = std::chrono::steady_clock::now();
-  for (size_t b = 0; b < banks_.size(); ++b) {
-    int64_t row_bytes = destinations_[2 * (layer_id * banks_.size() + b) + 1];
+  for (size_t b = 0; b < bank_data_.size(); ++b) {
+    int64_t row_bytes = destinations_[2 * (layer_id * bank_data_.size() + b) + 1];
     uint8_t* row = bank_row(layer_id, static_cast<int64_t>(b), buffer, index);
     if (is_store) {
       std::memcpy(entry, row, row_bytes);
@@ -822,6 +864,7 @@ void ExpertService::finish_buffer(PrefillBuffer& buffer, int64_t wait_ns) {
 }
 
 void ExpertService::fill_initial(const std::vector<int32_t>& flat_ids) {
+  stop_warm_fill();
   std::lock_guard<std::mutex> lock(call_mutex_);
   check_healthy();
   release_spares();
@@ -876,6 +919,9 @@ ExpertService::serve(int layer_id, const std::vector<int32_t>& expert_ids, uint3
           "ExpertService: prefill layer " + std::to_string(buffer.layer_id) +
           " is still being read into its prefill buffer; wait for it first");
     }
+  }
+  if (!warm_read_.empty()) {
+    publish_warm(layer_id, expert_ids);
   }
   if (victims_ && !pending_stores_.empty()) {
     // An expert whose store is still deferred is wanted again: store it first (a victim hit).
@@ -1022,6 +1068,7 @@ int ExpertService::prefill_buffer_id(int layer_id, int buffer_id, const char* wh
 }
 
 void ExpertService::begin_prefill() {
+  stop_warm_fill();
   std::lock_guard<std::mutex> lock(call_mutex_);
   check_healthy();
   release_spares();
@@ -1294,6 +1341,241 @@ void ExpertService::pause_reads(bool is_paused) {
 std::vector<int32_t> ExpertService::victim_cache_ids() {
   std::lock_guard<std::mutex> lock(call_mutex_);
   return victims_ ? victims_->flat_ids() : std::vector<int32_t>();
+}
+
+void ExpertService::set_banks(std::vector<mx::array> banks, std::vector<int64_t> bank_bytes) {
+  stop_warm_fill();
+  std::lock_guard<std::mutex> lock(call_mutex_);
+  for (PrefillBuffer& buffer : buffers_) {
+    if (!buffer.is_waited) {
+      auto started = std::chrono::steady_clock::now();
+      wait_for(*buffer.batch);
+      finish_buffer(buffer, nanoseconds_since(started));
+    }
+  }
+  if (banks.empty()) {
+    // Detached between two mappings of the banks: no read may run until the next set_banks.
+    banks_.clear();
+    bank_bytes_.clear();
+    return;
+  }
+  int64_t num_banks = static_cast<int64_t>(bank_data_.size());
+  if (static_cast<int64_t>(banks.size()) != num_banks) {
+    throw std::invalid_argument("ExpertService.set_banks: one array per bank");
+  }
+  for (int64_t b = 0; b < num_banks; ++b) {
+    if (static_cast<uint8_t*>(shared_data(banks[b], "bank " + std::to_string(b))) !=
+        bank_data_[b]) {
+      throw std::invalid_argument(
+          "ExpertService.set_banks: bank " + std::to_string(b) +
+          " moved; only its length may change");
+    }
+    if (2 * buffer_bytes_[b] > static_cast<int64_t>(banks[b].nbytes())) {
+      throw std::invalid_argument("ExpertService.set_banks: the prefill buffers outgrow a bank");
+    }
+  }
+  std::vector<int64_t> new_bytes = checked_bank_bytes(banks, std::move(bank_bytes));
+  for (int layer_id = 0; layer_id < num_layers_; ++layer_id) {
+    int32_t end = lru_.pool_end(lru_.pool_of_layer(layer_id));
+    for (int64_t b = 0; b < num_banks; ++b) {
+      int64_t offset = destinations_[2 * (layer_id * num_banks + b)];
+      int64_t row = destinations_[2 * (layer_id * num_banks + b) + 1];
+      if (offset + end * row > new_bytes[b]) {
+        throw std::invalid_argument(
+            "ExpertService.set_banks: bank " + std::to_string(b) + " ends before layer " +
+            std::to_string(layer_id) + "'s slots in use; shrink the pool first");
+      }
+    }
+  }
+  banks_ = std::move(banks);
+  bank_bytes_ = std::move(new_bytes);
+}
+
+void ExpertService::set_pool_end(int32_t pool, int32_t end) {
+  stop_warm_fill();
+  std::lock_guard<std::mutex> lock(call_mutex_);
+  check_healthy();
+  if (victims_) {
+    throw std::logic_error("ExpertService.set_pool_end: elastic pools take no victim cache");
+  }
+  release_spares();
+  for (PrefillBuffer& buffer : buffers_) {
+    if (!buffer.is_waited) {
+      auto started = std::chrono::steady_clock::now();
+      wait_for(*buffer.batch);
+      finish_buffer(buffer, nanoseconds_since(started));
+    }
+  }
+  int64_t num_banks = static_cast<int64_t>(bank_data_.size());
+  if (static_cast<int64_t>(banks_.size()) != num_banks) {
+    throw std::logic_error("ExpertService.set_pool_end: the banks are detached (set_banks)");
+  }
+  for (int layer_id = 0; layer_id < num_layers_; ++layer_id) {
+    if (lru_.pool_of_layer(layer_id) != pool) {
+      continue;
+    }
+    for (int64_t b = 0; b < num_banks; ++b) {
+      int64_t offset = destinations_[2 * (layer_id * num_banks + b)];
+      int64_t row = destinations_[2 * (layer_id * num_banks + b) + 1];
+      if (offset + static_cast<int64_t>(end) * row > bank_bytes_[b]) {
+        throw std::invalid_argument(
+            "ExpertService.set_pool_end: bank " + std::to_string(b) + " ends before slot " +
+            std::to_string(end) + "; grow the banks first (set_banks)");
+      }
+    }
+  }
+  lru_.set_pool_end(pool, end);
+}
+
+void ExpertService::warm_fill(
+    std::vector<int32_t> flat_ids,
+    int32_t pool,
+    int32_t from,
+    uint32_t step,
+    int max_in_flight) {
+  stop_warm_fill();
+  check_healthy();
+  if (victims_) {
+    throw std::logic_error("ExpertService.warm_fill: elastic pools take no victim cache");
+  }
+  if (max_in_flight < 1) {
+    throw std::invalid_argument("ExpertService.warm_fill: max_in_flight must be positive");
+  }
+  int32_t num_ids = num_layers_ * num_experts_;
+  for (int32_t flat_id : flat_ids) {
+    if (flat_id < 0 || flat_id >= num_ids) {
+      throw std::invalid_argument("ExpertService.warm_fill: flat id out of range");
+    }
+  }
+  warm_ids_ = std::move(flat_ids);
+  warm_pool_ = pool;
+  warm_from_ = from;
+  warm_step_ = step;
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    warm_limit_ = max_in_flight;
+  }
+  is_stopping_warm_.store(false, std::memory_order_release);
+  warm_thread_ = std::thread(&ExpertService::warm_loop, this);
+}
+
+void ExpertService::stop_warm_fill() {
+  if (!warm_thread_.joinable()) {
+    return;
+  }
+  is_stopping_warm_.store(true, std::memory_order_release);
+  warm_thread_.join();
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    warm_limit_ = 0;
+  }
+  std::lock_guard<std::mutex> lock(call_mutex_);
+  for (const auto& [flat_id, slot] : warm_read_) {
+    lru_.release_held(slot);
+    stats_.warm_discarded += 1;
+  }
+  warm_read_.clear();
+}
+
+void ExpertService::publish_warm(int layer_id, const std::vector<int32_t>& expert_ids) {
+  for (const auto& [flat_id, slot] : warm_read_) {
+    bool is_requested = flat_id / num_experts_ == layer_id &&
+        std::find(expert_ids.begin(), expert_ids.end(), flat_id % num_experts_) != expert_ids.end();
+    if (!is_requested && lru_.place_held(slot, flat_id, warm_step_)) {
+      stats_.warm_placed += 1;
+    } else {
+      lru_.release_held(slot);
+      stats_.warm_discarded += 1;
+    }
+  }
+  warm_read_.clear();
+}
+
+void ExpertService::cancel_warm_reads() {
+  int64_t cancelled = 0;
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    cancelled = static_cast<int64_t>(warm_queue_.size());
+    warm_queue_.clear();
+  }
+  warm_batch_.remaining.fetch_sub(cancelled, std::memory_order_release);
+}
+
+void ExpertService::warm_loop() {
+  // Behind the IO threads and the coordinator: decode's misses come first.
+  pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+  // One layer's experts a batch (a ReadBatch reads one layer), from a window of the list.
+  const size_t batch_experts = 8;
+  const size_t window = 256;
+  std::vector<uint8_t> is_taken(warm_ids_.size(), 0);
+  size_t next = 0;
+  bool is_out_of_slots = false;
+  while (!is_out_of_slots && !is_stopping_warm_.load(std::memory_order_acquire)) {
+    std::vector<ExpertLoad> loads;
+    int layer_id = -1;
+    {
+      std::lock_guard<std::mutex> lock(call_mutex_);
+      if (has_failed_.load(std::memory_order_acquire)) {
+        return;
+      }
+      while (next < warm_ids_.size() && is_taken[next]) {
+        ++next;
+      }
+      if (next == warm_ids_.size()) {
+        return;
+      }
+      layer_id = warm_ids_[next] / num_experts_;
+      for (size_t j = next; j < warm_ids_.size() && j < next + window; ++j) {
+        if (loads.size() == batch_experts) {
+          break;
+        }
+        int32_t flat_id = warm_ids_[j];
+        if (is_taken[j] || flat_id / num_experts_ != layer_id) {
+          continue;
+        }
+        is_taken[j] = 1;
+        if (lru_.slot_of(flat_id) >= 0) {
+          continue;
+        }
+        int32_t slot = lru_.claim_unused_slot(warm_pool_, warm_from_);
+        if (slot < 0) {
+          is_out_of_slots = true;
+          break;
+        }
+        loads.emplace_back(flat_id % num_experts_, slot);
+      }
+      if (loads.empty()) {
+        continue;
+      }
+      submit(warm_batch_, layer_id, loads);
+    }
+    bool is_cancelled = false;
+    while (warm_batch_.remaining.load(std::memory_order_acquire) != 0) {
+      if (!is_cancelled && is_stopping_warm_.load(std::memory_order_acquire)) {
+        cancel_warm_reads();
+        is_cancelled = true;
+        continue;
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    std::lock_guard<std::mutex> lock(call_mutex_);
+    bool is_whole = !is_cancelled && warm_batch_.error.empty();
+    for (const auto& [expert, slot] : loads) {
+      if (is_whole) {
+        // Mapped only in serve, before its reply: mapped mid-step, a row the GPU found absent
+        // would be a miss the cache no longer sees.
+        warm_read_.emplace_back(layer_id * num_experts_ + expert, slot);
+      } else {
+        lru_.release_held(slot);
+        stats_.warm_discarded += 1;
+      }
+    }
+    stats_.warm_bytes_read += warm_batch_.bytes_read.load(std::memory_order_relaxed);
+    if (!warm_batch_.error.empty()) {
+      fail(MailboxError::Io, warm_batch_.error);
+      return;
+    }
+  }
 }
 
 } // namespace ftmetal

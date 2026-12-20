@@ -48,6 +48,7 @@ from ftmetal.message.tokenizer import (
     PromptAdmittedMsg,
 )
 from ftmetal.mm.item import MMItem
+from ftmetal.moe.elastic import DECODE_RESERVE_TOKENS
 from ftmetal.scheduler.cache import CacheManager, resolve_cache_type
 from ftmetal.scheduler.decode import DecodeManager
 from ftmetal.scheduler.mm import make_mrope_positions, mm_block_ends, plan_mm_batch
@@ -423,6 +424,8 @@ class Scheduler:
         )
         if batch is None:
             return None
+        # Elastic offload cache: decode and prefill slots, before the batch's lookups are set up.
+        self.engine.set_expert_phase(self.wants_decode_slots(batch))
         forward_input = self.prepare_batch(batch)
         # Reported only once the batch is prepared, so a prompt is admitted exactly once.
         self.prompt_admissions.extend(
@@ -430,6 +433,23 @@ class Scheduler:
             for uid, prompt_tokens, cached_tokens in batch.prompt_admissions
         )
         return forward_input
+
+    def wants_decode_slots(self, batch: Batch) -> bool:
+        """Elastic: a decode grows the pool once one of its requests has decoded
+        FTMETAL_DECODE_GROW_AFTER tokens. A grown pool stays grown until a prefill of more
+        tokens than the decode slots were planned beside."""
+        cache = self.moe_offload_cache
+        if cache is None or cache.elastic is None:
+            return batch.is_decode
+        if not batch.is_decode:
+            # Split banks: only the decode kernels read the extension.
+            return (
+                cache.is_decode_pool
+                and batch.num_tokens <= DECODE_RESERVE_TOKENS
+                and not cache.split_slot
+            )
+        grow_after = cache.elastic.settings.grow_after
+        return cache.is_decode_pool or any(req.generated_len >= grow_after for req in batch.reqs)
 
     def prefill_budget(self) -> int:
         """max_extend_tokens, or with an offload cache, for a prefill that will look its experts

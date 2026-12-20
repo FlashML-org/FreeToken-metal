@@ -243,6 +243,16 @@ void bind_arena(Graph& graph, const mx::array& arena);
 // Fill the arena of a bound graph with 0xFF once the GPU is idle.
 void poison_arena(const Graph& graph);
 
+// Bind arrays[i]'s buffer wherever the graph binds the external buffer at old_buffers[i] (an
+// elastic expert bank remapped over the same memory); returns how many bindings moved.
+int64_t rebind_external(
+    Graph& graph,
+    const std::vector<uintptr_t>& old_buffers,
+    const std::vector<mx::array>& arrays);
+
+// The address of an evaluated array's MTLBuffer, for rebind_external.
+uintptr_t buffer_address(const mx::array& array);
+
 // Count encoder and command-buffer calls on this thread without recording them.
 void begin_count();
 CallCounts end_count();
