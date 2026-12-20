@@ -290,6 +290,7 @@ def init_pool_rows_library(source: str) -> None: ...
 def init_gdn_decode_library(source: str) -> None: ...
 def init_mha_decode_library(source: str) -> None: ...
 def init_mha_prefill_library(source: str) -> None: ...
+def init_gather_sorted_nax_libraries(affine_source: str, affine_pair_codes_source: str) -> None: ...
 def init_gather_sorted_libraries(
     affine_source: str, affine_pair_codes_source: str, fp_source: str, unquantized_source: str
 ) -> None: ...
@@ -422,7 +423,34 @@ def gather_qmm_sorted(
     *,
     stream: Stream = None,
 ) -> mx.array: ...
+def gather_qmm_sorted_nax(
+    x: mx.array,
+    w: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    expert_offsets: mx.array,
+    expert_bytes: mx.array,
+    n: int,
+    group_size: int,
+    bits: int,
+    *,
+    stream: Stream = None,
+) -> mx.array: ...
 def gather_qmm_sorted_pair_codes(
+    x: mx.array,
+    w: mx.array,
+    codes: mx.array,
+    pairs: mx.array,
+    expert_offsets: mx.array,
+    expert_bytes: mx.array,
+    n: int,
+    group_size: int,
+    bits: int,
+    code_bits: int,
+    *,
+    stream: Stream = None,
+) -> mx.array: ...
+def gather_qmm_sorted_pair_codes_nax(
     x: mx.array,
     w: mx.array,
     codes: mx.array,

@@ -14,7 +14,9 @@ mostly empty experts (the first and last among them), fewer than 16 rows, no row
 2-6 and 8 with group sizes 32, 64 and 128, mxfp4, nvfp4, mxfp8 and unquantized weights (also
 with a partial K tile), each dtype. gather_qmm_sorted_pair_codes must equal gather_qmm_sorted on
 the scales and biases its codes stand for bit for bit, on every affine case with 13-bit codes and
-three with 16, 9 and 1, at the experts' byte offsets into a bank and behind other bytes.
+three with 16, 9 and 1, at the experts' byte offsets into a bank and behind other bytes. On a GPU
+with matrix units, gather_qmm_sorted_nax must equal MLX's NAX kernels the same way on every bf16
+and fp16 affine case, and gather_qmm_sorted_pair_codes_nax gather_qmm_sorted_nax.
 """
 
 from __future__ import annotations
@@ -31,7 +33,9 @@ from ftmetal.kernel.moe.gather_sorted import (
     QuantMode,
     gather_mm_sorted,
     gather_qmm_sorted,
+    gather_qmm_sorted_nax,
     gather_qmm_sorted_pair_codes,
+    gather_qmm_sorted_pair_codes_nax,
 )
 from ftmetal.kernel.ref import pair_code_bank_ref
 
@@ -84,14 +88,18 @@ class Case:
             return FP_BLOCK_SHAPES[self.mode]
 
     @property
-    def is_bit_exact(self) -> bool:
-        """MLX's own rule for taking the rhs-sorted kernel, on its non-NAX path
-        (GatherQMM::eval_gpu and GatherMM::eval_gpu)."""
+    def is_rhs(self) -> bool:
+        """MLX's own rule for taking the rhs-sorted kernel (GatherQMM::eval_gpu and
+        GatherMM::eval_gpu)."""
         if self.mode is None:
-            is_rhs = True
+            return True
         else:
-            is_rhs = self.num_rows >= 16 and self.num_rows // self.num_experts >= 4
-        return is_rhs and not has_matrix_units()
+            return self.num_rows >= 16 and self.num_rows // self.num_experts >= 4
+
+    @property
+    def is_bit_exact(self) -> bool:
+        """Whether MLX runs the rhs kernel the simdgroup kernels copy: its non-NAX one."""
+        return self.is_rhs and not has_matrix_units()
 
     def __str__(self) -> str:
         dtype = {mx.bfloat16: "bf16", mx.float16: "fp16", mx.float32: "fp32"}[self.dtype]
@@ -223,9 +231,21 @@ def gather_sorted(
     bank: tuple[mx.array, ...],
     expert_offsets: mx.array,
     expert_bytes: mx.array,
+    nax: bool = False,
 ) -> mx.array:
-    """The case's kernel over the bank arrays at expert_bytes."""
-    if case.mode is None:
+    """The case's kernel over the bank arrays at expert_bytes; nax: an affine case's on the
+    matrix units."""
+    if nax:
+        return gather_qmm_sorted_nax(
+            x,
+            *bank,
+            expert_offsets,
+            expert_bytes,
+            n=case.output_size,
+            group_size=case.group_size,
+            bits=case.bits,
+        )
+    elif case.mode is None:
         return gather_mm_sorted(x, bank[0], expert_offsets, expert_bytes, n=case.output_size)
     else:
         bits, group_size = case.quantization
@@ -283,7 +303,19 @@ def test_matches_mlx(case: Case) -> None:
         offsets = expert_bytes(slots, bank, pads)
         assert mx.array_equal(gather_sorted(case, x, raw, expert_offsets, offsets), out)
     assert out.shape == (case.num_rows, 1, case.output_size) and out.dtype == case.dtype
-    if case.is_bit_exact:
+    assert_matches(case, out, expected, case.is_bit_exact)
+    if case.mode == "affine" and case.dtype != mx.float32 and has_matrix_units():
+        nax = gather_sorted(
+            case, x, resident, expert_offsets, expert_bytes(identity, resident), True
+        )
+        assert_matches(case, nax, expected, case.is_rhs)
+        if case.bank_size is not None:
+            assert mx.array_equal(gather_sorted(case, x, raw, expert_offsets, offsets, True), nax)
+
+
+def assert_matches(case: Case, out: mx.array, expected: mx.array, is_bit_exact: bool) -> None:
+    """out equals expected bit for bit, or within the tolerance table where MLX runs a matvec."""
+    if is_bit_exact:
         assert mx.array_equal(out, expected)
     else:
         reference = np.array(expected.astype(mx.float32))
@@ -360,6 +392,31 @@ def test_pair_codes_matches_affine(case: Case, code_bits: int) -> None:
     assert mx.array_equal(
         pair_codes(raw_w, raw_rows, expert_bytes(slots, (w, rows), pads)), expected
     )
+    if case.dtype != mx.float32 and has_matrix_units():
+        expected_nax = gather_qmm_sorted_nax(
+            x,
+            w,
+            scales,
+            biases,
+            expert_offsets,
+            expert_bytes(slots, (w, scales, biases)),
+            n=case.output_size,
+            group_size=case.group_size,
+            bits=case.bits,
+        )
+        out_nax = gather_qmm_sorted_pair_codes_nax(
+            x,
+            raw_w,
+            raw_rows,
+            pairs,
+            expert_offsets,
+            expert_bytes(slots, (w, rows), pads),
+            n=case.output_size,
+            group_size=case.group_size,
+            bits=case.bits,
+            code_bits=code_bits,
+        )
+        assert mx.array_equal(out_nax, expected_nax)
 
 
 def test_rejects_unsupported_arguments() -> None:

@@ -21,6 +21,7 @@ their scales and biases, which the pair-code kernels look up in the layer's pair
 
 from __future__ import annotations
 
+import functools
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -30,12 +31,16 @@ import mlx.core as mx
 import numpy as np
 from mlx.utils import tree_unflatten
 
+from ftmetal.env import read_env
+from ftmetal.kernel.attention.mha.mha_prefill import has_matrix_units
 from ftmetal.kernel.moe.affine.affine_gather_qmv_pair_codes import affine_gather_qmv_pair_codes
 from ftmetal.kernel.moe.gather_sorted import (
     FLOAT_INPUT_TILE,
     gather_mm_sorted,
     gather_qmm_sorted,
+    gather_qmm_sorted_nax,
     gather_qmm_sorted_pair_codes,
+    gather_qmm_sorted_pair_codes_nax,
 )
 from ftmetal.kernel.moe.moe_align import ExpertAlignment, moe_align, moe_combine
 from ftmetal.layers.activation import gelu_tanh_and_mul, silu_and_mul, softcap_silu_and_mul
@@ -46,6 +51,27 @@ from ftmetal.layers.quantization.linear import scale_output
 # From this many (token, expert) pairs the expert-sorted path is at least as fast as the
 # unsorted one; measured on the M4 Pro at Qwen3.6-35B-A3B shapes (256 experts, top-8, 4-bit).
 SORT_MIN_PAIRS = 32
+
+
+OffloadGemm = Literal["simdgroup", "nax"]
+
+
+@functools.cache
+def matrix_units() -> bool:
+    return has_matrix_units()
+
+
+def offload_gemm() -> OffloadGemm:
+    """FTMETAL_OFFLOAD_GEMM (simdgroup or nax), else nax where the GPU has matrix units: the
+    kernel an offload cache's affine prefill experts run on in bf16 and fp16 (fp32 stays on
+    simdgroup, the matrix units multiply it at tf32). Read per call, not once per process."""
+    value = read_env("OFFLOAD_GEMM")
+    if value is None:
+        return "nax" if matrix_units() else "simdgroup"
+    elif value == "simdgroup" or value == "nax":
+        return value
+    else:
+        raise ValueError(f"FTMETAL_OFFLOAD_GEMM must be simdgroup or nax, got {value!r}")
 
 
 @dataclass(frozen=True)
@@ -467,9 +493,13 @@ class AffineMoEMethod(UnquantizedMoEMethod):
             return super().gather_sorted(projection, banks, x, expert_offsets, expert_bytes)
         else:
             assert isinstance(scheme, AffineScheme), f"{projection} is not affine quantized"
+            nax = x.dtype != mx.float32 and offload_gemm() == "nax"
             if f"{projection}.codes" in banks:
                 pairs = banks["pairs"]
-                return gather_qmm_sorted_pair_codes(
+                pair_codes = (
+                    gather_qmm_sorted_pair_codes_nax if nax else gather_qmm_sorted_pair_codes
+                )
+                return pair_codes(
                     x,
                     banks[f"{projection}.weight"],
                     banks[f"{projection}.codes"],
@@ -480,6 +510,18 @@ class AffineMoEMethod(UnquantizedMoEMethod):
                     group_size=scheme.group_size,
                     bits=scheme.bits,
                     code_bits=pairs.shape[0].bit_length() - 1,
+                )
+            elif nax:
+                return gather_qmm_sorted_nax(
+                    x,
+                    banks[f"{projection}.weight"],
+                    banks[f"{projection}.scales"],
+                    banks[f"{projection}.biases"],
+                    expert_offsets,
+                    expert_bytes,
+                    n=output_size,
+                    group_size=scheme.group_size,
+                    bits=scheme.bits,
                 )
             else:
                 return gather_qmm_sorted(

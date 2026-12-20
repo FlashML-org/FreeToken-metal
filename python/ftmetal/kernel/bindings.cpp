@@ -37,6 +37,11 @@ NB_MODULE(_C, m) {
       "affine_pair_codes_source"_a,
       "fp_source"_a,
       "unquantized_source"_a);
+  m.def(
+      "init_gather_sorted_nax_libraries",
+      &ftmetal::init_gather_sorted_nax_libraries,
+      "affine_source"_a,
+      "affine_pair_codes_source"_a);
   m.def("init_sample_tokens_library", &ftmetal::init_sample_tokens_library, "source"_a);
   m.def("init_moe_lookup_library", &ftmetal::init_moe_lookup_library, "source"_a);
   m.def("init_affine_glu_pending_library", &ftmetal::init_affine_glu_pending_library, "source"_a);
@@ -191,6 +196,22 @@ NB_MODULE(_C, m) {
       "x[b] @ dequantize(expert e's weights at its byte offsets).T for the rows b of each expert e; returns [B, 1, n].");
 
   m.def(
+      "gather_qmm_sorted_nax",
+      &ftmetal::gather_qmm_sorted_nax,
+      "x"_a,
+      "w"_a,
+      "scales"_a,
+      "biases"_a,
+      "expert_offsets"_a,
+      "expert_bytes"_a,
+      "n"_a,
+      "group_size"_a,
+      "bits"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      "gather_qmm_sorted in affine on the GPU matrix units (NAX); returns [B, 1, n].");
+
+  m.def(
       "gather_qmm_sorted_pair_codes",
       &ftmetal::gather_qmm_sorted_pair_codes,
       "x"_a,
@@ -206,6 +227,23 @@ NB_MODULE(_C, m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       "gather_qmm_sorted for affine experts in pair-code rows, each group's scale and bias the pair table's at its code; returns [B, 1, n].");
+
+  m.def(
+      "gather_qmm_sorted_pair_codes_nax",
+      &ftmetal::gather_qmm_sorted_pair_codes_nax,
+      "x"_a,
+      "w"_a,
+      "codes"_a,
+      "pairs"_a,
+      "expert_offsets"_a,
+      "expert_bytes"_a,
+      "n"_a,
+      "group_size"_a,
+      "bits"_a,
+      "code_bits"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      "gather_qmm_sorted_pair_codes on the GPU matrix units (NAX); returns [B, 1, n].");
 
   m.def(
       "gather_mm_sorted",
