@@ -75,13 +75,16 @@ def affine_glu_pending(
     group_size: int,
     bits: int,
     activation: Literal["silu", "gelu_tanh"],
+    ext: tuple[mx.array, ...] | None = None,
+    split_slot: int = 0,
 ) -> GluPendingOutputs:
     """activation(gate) * up of every routed pair's gate_up rows: x [T, 1, 1, H] through the
     gate_up bank w [S, 2I, H * bits / 32] uint32 and its scales, the resident pairs' rows
     gate_up_resident [T, top_k, 1, 2I], moe_lookup_issue's slots and issued.
 
     slot_of and mailbox are the offload cache's (the mailbox as moe_lookup_issue returned it);
-    after is never read, only evaluated first (the shared expert's output).
+    after is never read, only evaluated first (the shared expert's output). ext: elastic split
+    banks' (w, codes) or (w, scales, biases) of the slots from split_slot on.
     """
     output_size, input_size = w.shape[1], x.shape[-1]
     is_fast = (
@@ -91,6 +94,34 @@ def affine_glu_pending(
         scales_or_codes, biases_or_pairs, code_bits = scales.codes, scales.pairs, scales.code_bits
     else:
         scales_or_codes, biases_or_pairs, code_bits = scales.scales, scales.biases, 0
+    if ext is not None:
+        # Over pair codes the pair table is the layer's, not a bank's.
+        biases_ext = biases_or_pairs if isinstance(scales, PairCodeScales) else ext[2]
+        act, resolved_slots, mailbox = _C.affine_glu_pending_split(
+            x,
+            w,
+            scales_or_codes,
+            biases_or_pairs,
+            ext[0],
+            ext[1],
+            biases_ext,
+            gate_up_resident,
+            slots,
+            issued,
+            slot_of,
+            mailbox,
+            after,
+            layer_id,
+            slot_base,
+            num_experts,
+            group_size,
+            bits,
+            code_bits,
+            is_fast,
+            activation,
+            split_slot,
+        )
+        return GluPendingOutputs(act, resolved_slots, mailbox)
     act, resolved_slots, mailbox = _C.affine_glu_pending(
         x,
         w,

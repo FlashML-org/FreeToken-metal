@@ -53,6 +53,34 @@ std::vector<mx::array> affine_glu_pending(
     const std::string& activation,
     mx::StreamOrDevice s = {});
 
+// affine_glu_pending over elastic split banks: slots from split_slot on lie in w_ext,
+// scales_or_codes_ext and biases_or_pairs_ext (the pair table again over pair codes) at
+// slot - split_slot, in arrays shaped as the base banks but for their slot count.
+std::vector<mx::array> affine_glu_pending_split(
+    const mx::array& x,
+    const mx::array& w,
+    const mx::array& scales_or_codes,
+    const mx::array& biases_or_pairs,
+    const mx::array& w_ext,
+    const mx::array& scales_or_codes_ext,
+    const mx::array& biases_or_pairs_ext,
+    const mx::array& gate_up_resident,
+    const mx::array& slots,
+    const mx::array& issued,
+    const mx::array& slot_of,
+    const mx::array& mailbox,
+    const mx::array& after,
+    int layer_id,
+    int slot_base,
+    int num_experts,
+    int group_size,
+    int bits,
+    int code_bits,
+    bool is_fast,
+    const std::string& activation,
+    int split_slot,
+    mx::StreamOrDevice s = {});
+
 struct AffineGluPendingConfig {
   int layer_id;
   int slot_base;
@@ -63,6 +91,8 @@ struct AffineGluPendingConfig {
   int code_bits;
   bool is_fast;
   std::string activation;
+  // Elastic split banks: the first slot of the *_ext banks (0: one bank each).
+  int split_slot = 0;
 
   bool operator==(const AffineGluPendingConfig&) const = default;
 };

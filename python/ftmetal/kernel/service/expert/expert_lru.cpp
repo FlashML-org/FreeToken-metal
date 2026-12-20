@@ -1,6 +1,7 @@
 #include "service/expert/expert_lru.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <functional>
 #include <stdexcept>
@@ -82,6 +83,7 @@ SlotLru::SlotLru(
       last_use_data_(static_cast<uint32_t*>(shared_data(last_use_, "last_use"))),
       expert_call_(num_experts, 0) {
   check_layout(num_layers, num_experts, buffer_size, layer_pools, pool_bounds, pool_volatile);
+  pool_ends_.assign(pool_bounds_.begin() + 1, pool_bounds_.end());
   if (slot_of_.dtype() != mx::int32 ||
       slot_of_.size() != static_cast<size_t>(num_layers) * num_experts) {
     throw std::invalid_argument("SlotLru: slot_of must be int32 [num_layers * num_experts]");
@@ -130,10 +132,10 @@ std::vector<int32_t> SlotLru::fill(const std::vector<int32_t>& flat_ids) {
           "SlotLru.fill: flat id " + std::to_string(flat_id) + " is out of range or repeated");
     }
     int32_t pool = layer_pools_[flat_id / num_experts_];
-    if (next_slot[pool] == pool_bounds_[pool + 1]) {
+    if (next_slot[pool] == pool_ends_[pool]) {
       throw std::invalid_argument(
           "SlotLru.fill: pool " + std::to_string(pool) + " has more experts than its " +
-          std::to_string(pool_bounds_[pool + 1] - pool_bounds_[pool]) + " slots");
+          std::to_string(pool_slots(pool)) + " slots");
     }
     slots[j] = next_slot[pool]++;
     id_of_slot_[slots[j]] = flat_id;
@@ -180,7 +182,7 @@ SlotLru::resolve(int layer_id, const std::vector<int32_t>& expert_ids, uint32_t 
   candidates_.clear();
   int32_t pool = layer_pools_[layer_id];
   int32_t pool_begin = pool_bounds_[pool];
-  int32_t pool_end = pool_bounds_[pool + 1];
+  int32_t pool_end = pool_ends_[pool];
   for (int32_t slot = pool_begin; slot < pool_end; ++slot) {
     // LRFU's order could put a slot an earlier layer used this step first; LRU's never does.
     if (slot_call_[slot] != call_ && !is_held_[slot] &&
@@ -229,8 +231,60 @@ SlotLru::resolve(int layer_id, const std::vector<int32_t>& expert_ids, uint32_t 
   return assignment;
 }
 
+void SlotLru::set_pool_end(int32_t pool, int32_t end) {
+  if (pool < 0 || pool >= static_cast<int32_t>(pool_ends_.size())) {
+    throw std::out_of_range("SlotLru.set_pool_end: pool " + std::to_string(pool));
+  }
+  if (end <= pool_bounds_[pool] + pool_volatile_[pool] || end > pool_bounds_[pool + 1]) {
+    throw std::invalid_argument(
+        "SlotLru.set_pool_end: end " + std::to_string(end) + " must lie past pool " +
+        std::to_string(pool) + "'s volatile slots and within its " +
+        std::to_string(pool_bounds_[pool + 1]) + "-slot capacity");
+  }
+  for (int32_t slot = end; slot < pool_ends_[pool]; ++slot) {
+    if (is_held_[slot]) {
+      throw std::logic_error(
+          "SlotLru.set_pool_end: slot " + std::to_string(slot) + " is held; release it first");
+    }
+    if (id_of_slot_[slot] >= 0) {
+      slot_of_data_[id_of_slot_[slot]] = -1;
+      id_of_slot_[slot] = -1;
+    }
+    last_use_data_[slot] = 0;
+    score_[slot] = 0.0;
+    counted_use_[slot] = 0u;
+  }
+  pool_ends_[pool] = end;
+}
+
+int32_t SlotLru::claim_unused_slot(int32_t pool, int32_t from) {
+  for (int32_t slot = std::max(from, pool_bounds_[pool]); slot < pool_ends_[pool]; ++slot) {
+    if (id_of_slot_[slot] < 0 && !is_held_[slot] && last_use_data_[slot] == 0) {
+      is_held_[slot] = 1;
+      return slot;
+    }
+  }
+  return -1;
+}
+
+bool SlotLru::place_held(int32_t slot, int32_t flat_id, uint32_t step) {
+  if (!is_held_[slot] || id_of_slot_[slot] >= 0) {
+    throw std::logic_error("SlotLru.place_held: slot " + std::to_string(slot) + " is no hold");
+  }
+  if (slot_of_data_[flat_id] >= 0) {
+    return false;
+  }
+  id_of_slot_[slot] = flat_id;
+  last_use_data_[slot] = step;
+  score_load(slot, step);
+  is_held_[slot] = 0;
+  // Published last: a lookup that finds the slot reads a whole row.
+  std::atomic_ref<int32_t>(slot_of_data_[flat_id]).store(slot, std::memory_order_release);
+  return true;
+}
+
 int32_t SlotLru::claim_free_slot(int32_t pool, uint32_t step) {
-  for (int32_t slot = pool_bounds_[pool]; slot < pool_bounds_[pool + 1]; ++slot) {
+  for (int32_t slot = pool_bounds_[pool]; slot < pool_ends_[pool]; ++slot) {
     if (id_of_slot_[slot] < 0 && !is_held_[slot] && last_use_data_[slot] < step &&
         slot_call_[slot] != call_) {
       is_held_[slot] = 1;
@@ -261,6 +315,35 @@ void SlotLru::move_load(int32_t from, int32_t to) {
   // it): once released it may take a load of this step again.
   last_use_data_[from] = 0;
   is_held_[from] = 1;
+}
+
+std::vector<int32_t>
+SlotLru::take_victims(int32_t pool, int64_t count, const std::vector<uint8_t>& is_protected) {
+  candidates_.clear();
+  for (int32_t slot = pool_bounds_[pool]; slot < pool_ends_[pool]; ++slot) {
+    int32_t flat_id = id_of_slot_[slot];
+    if (!is_held_[slot] && (flat_id < 0 || !is_protected[flat_id])) {
+      candidates_.push_back({last_use_data_[slot], flat_id, slot});
+    }
+  }
+  auto victims_end =
+      candidates_.begin() + std::min<int64_t>(count, static_cast<int64_t>(candidates_.size()));
+  std::partial_sort(
+      candidates_.begin(),
+      victims_end,
+      candidates_.end(),
+      [this](const Candidate& a, const Candidate& b) { return is_victim_before(a, b); });
+  std::vector<int32_t> slots;
+  for (auto victim = candidates_.begin(); victim != victims_end; ++victim) {
+    if (victim->flat_id >= 0) {
+      slot_of_data_[victim->flat_id] = -1;
+    }
+    id_of_slot_[victim->slot] = -1;
+    last_use_data_[victim->slot] = 0;
+    is_held_[victim->slot] = 1;
+    slots.push_back(victim->slot);
+  }
+  return slots;
 }
 
 void SlotLru::reset_scores() {

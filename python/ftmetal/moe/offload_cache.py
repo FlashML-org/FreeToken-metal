@@ -35,6 +35,7 @@ ahead next, and a copy-miss prefill's steps start at calls.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from typing import Literal, NamedTuple
 
@@ -45,6 +46,7 @@ from ftmetal.core import Batch
 from ftmetal.env import read_env
 from ftmetal.kernel._ext import _C
 from ftmetal.kernel.moe.moe_lookup import moe_lookup, moe_lookup_issue
+from ftmetal.moe.elastic import ElasticBanks
 from ftmetal.moe.slot_pools import MoeCachePolicy, SlotLayout, VictimMemoryKind, initial_experts
 from ftmetal.moe.source import ExpertSource
 
@@ -88,6 +90,14 @@ PREFILL_READS_AHEAD = 48
 # work is left after the reads, so the next layer's routing lands sooner and drops more of its
 # reads. A longer one's MoE outlasts its reads anyway. Only when each pair runs changes.
 RESIDENT_FIRST_TOKENS = 3072
+# Decode refill (FTMETAL_DECODE_REFILL=<experts per layer>, off by default): as a decode
+# follows a prefill (with an elastic pool, as the pool grows), each layer's experts most routed
+# by the prompt's last FTMETAL_DECODE_REFILL_TOKENS tokens, counts halving every quarter of them
+# and the last token's experts first, are read into slots in the background
+# (ExpertService.refill), this many ranks of every layer at a time, so the reply's first tokens
+# find them. Only speed changes.
+DECODE_REFILL_TOKENS = 256
+DECODE_REFILL_GROUP = 4
 
 
 class ResidentFirst(NamedTuple):
@@ -103,6 +113,14 @@ class ResidentFirst(NamedTuple):
 # copy-miss) or reads each layer's absent ones into a prefill buffer ahead of it (a long
 # prefill).
 MoeForwardMode = Literal["decode", "copy_miss", "overlap"]
+
+
+class SplitBanks(NamedTuple):
+    """Elastic split banks (FTMETAL_DECODE_SPLIT): the pool's slots from split_slot on lie in
+    ext, by role, at slot - split_slot."""
+
+    split_slot: int
+    ext: dict[str, mx.array]
 
 
 class IssuedLookup(NamedTuple):
@@ -136,6 +154,7 @@ class OffloadMoeCache:
         deferred_store_spares: list[int] | None = None,
         stall_timeout_s: float = STALL_TIMEOUT_S,
         run_coordinator: bool = True,
+        elastic: ElasticBanks | None = None,
     ) -> None:
         """slot_layout from plan_slot_layout, with prefill buffers when prefill_overlap is on,
         then a prefill of prefill_overlap_min_tokens or more reads its layers ahead;
@@ -150,7 +169,15 @@ class OffloadMoeCache:
         deferred victim stores (None: DEFERRED_STORE_SPARES in each pool of
         DEFERRED_STORE_MIN_POOL_SLOTS or more). Without run_coordinator nobody answers the
         lookups (a stalled coordinator, for tests); the watchdog fails a request unanswered for
-        stall_timeout_s."""
+        stall_timeout_s. elastic: banks mapped at slot_layout's length for prefill and at its
+        decode layout's for decode (set_decode_pool), the decode mapping first."""
+        self.elastic = elastic
+        # Elastic starts on the decode mapping, filled only up to the prefill slots.
+        self.fill_layout = slot_layout
+        if elastic is not None:
+            assert elastic.prefill is slot_layout
+            slot_layout = elastic.decode
+        self.is_decode_pool = True
         self.slot_layout = slot_layout
         self.layer_pools = slot_layout.layer_pools
         num_layers, num_experts = len(self.layer_pools), slot_layout.num_experts
@@ -171,10 +198,25 @@ class OffloadMoeCache:
         self.slot_bases = [pools[pool_id].first_slot for pool_id in self.layer_pools]
         layouts = [pools[pool_id].layout for pool_id in self.layer_pools]
         widths = slot_layout.bank_widths
-        self.banks = {
-            role: mx.zeros((num_bytes // widths[role], widths[role]), dtype=mx.uint8)
-            for role, num_bytes in slot_layout.bank_bytes.items()
-        }
+        # Split banks: the base banks hold the prefill slots for good, ext the decode-only ones
+        # while the pool is grown, placeholders while it is shrunk.
+        self.split_slot = 0
+        self.ext: dict[str, mx.array] = {}
+        self.ext_placeholders: dict[str, mx.array] = {}
+        bank_bytes: list[int] = []
+        if elastic is not None and elastic.settings.split:
+            self.split_slot = elastic.prefill.num_slots
+            self.banks = elastic.arrays(decode=False)
+            self.ext = elastic.ext_banks()
+            self.ext_placeholders = elastic.ext_placeholders()
+            bank_bytes = list(elastic.decode.bank_bytes.values())
+        elif elastic is not None:
+            self.banks = elastic.arrays(decode=True)
+        else:
+            self.banks = {
+                role: mx.zeros((num_bytes // widths[role], widths[role]), dtype=mx.uint8)
+                for role, num_bytes in slot_layout.bank_bytes.items()
+            }
         self.slot_of = mx.full((num_layers * num_experts,), -1, dtype=mx.int32)
         # The lookups update these in place and return them; lookup rebinds them, and a
         # command graph replay passes and returns them as pools.
@@ -189,22 +231,7 @@ class OffloadMoeCache:
             self.hit_stats,
             self.pairs or [],
         )
-        # Each pool's rows in its layout, views of the banks.
-        self.pool_banks = [
-            {
-                role: self.banks[role][
-                    pool.offsets[role] // widths[role] : (
-                        pool.offsets[role] + pool.num_slots * spec.nbytes
-                    )
-                    // widths[role]
-                ]
-                .view(spec.dtype)
-                .reshape(pool.num_slots, *spec.shape)
-                for role, spec in pool.layout.items()
-            }
-            for pool in pools
-        ]
-        mx.eval(self.pool_banks)
+        self.pool_banks = self.map_pool_banks()
         # [num_layers, num_banks, 2]: the byte offset of slot 0's row (slot s at offset + s *
         # row) and the row's bytes, and [num_banks] each prefill buffer's bytes.
         self.destinations = np.array(
@@ -256,6 +283,7 @@ class OffloadMoeCache:
             pool_spares=deferred_store_spares,
             lrfu_half_life=LRFU_HALF_LIFE if cache_policy == "lrfu" else 0.0,
             ssd_keepalive_us=ssd_keepalive_us,
+            bank_bytes=bank_bytes,
         )
         # The MoE layer of each MoE call of one forward, whose first runs once: its call
         # starts a forward's count of calls.
@@ -277,6 +305,8 @@ class OffloadMoeCache:
         self.prefill_expert_bytes: dict[int, dict[str, mx.array]] = {}
         self.prefill_previous_output: mx.array | None = None
         self.prefill_routed_rate = np.zeros((num_layers, num_experts))
+        # Elastic: each layer's routing counts in the last overlap prefill forward.
+        self.prefill_counts: np.ndarray | None = None
         # The overlap prefill's tokens, each prefetched call's slot map (by prefill step) and
         # the layers whose routing splits their MoE (resident_first), with their expert bytes
         # ahead of their reads.
@@ -289,10 +319,130 @@ class OffloadMoeCache:
         # Each layer's router, predicting its routing from an input (set_routers); none: the
         # read-ahead goes by routed rate alone.
         self.routers: dict[int, Callable[[mx.array], mx.array]] = {}
+        # Decode refill: experts per layer (0: off), the prompt tail it weighs, and each
+        # layer's routing int32 [tokens, top_k] of that tail so far.
+        self.refill_experts = int(read_env("DECODE_REFILL") or 0)
+        self.refill_tokens = int(read_env("DECODE_REFILL_TOKENS") or DECODE_REFILL_TOKENS)
+        self.refill_routing: dict[int, np.ndarray] = {}
+        # Elastic with refill: the grow's warm order, read by the refill after its plan instead
+        # of by the warm fill's thread.
+        self.warm_tail: list[int] = []
 
     @property
     def nbytes(self) -> int:
         return sum(bank.nbytes for bank in self.banks.values())
+
+    def map_pool_banks(self) -> list[dict[str, mx.array]]:
+        """Each pool's rows in its layout, views of the banks (split banks: the prefill slots')."""
+        widths = self.slot_layout.bank_widths
+        pools = self.slot_layout.pools
+        if self.split_slot:
+            assert self.elastic is not None
+            pools = self.elastic.prefill.pools
+        pool_banks = [
+            {
+                role: self.banks[role][
+                    pool.offsets[role] // widths[role] : (
+                        pool.offsets[role] + pool.num_slots * spec.nbytes
+                    )
+                    // widths[role]
+                ]
+                .view(spec.dtype)
+                .reshape(pool.num_slots, *spec.shape)
+                for role, spec in pool.layout.items()
+            }
+            for pool in pools
+        ]
+        mx.eval(pool_banks)
+        return pool_banks
+
+    def split_banks(self) -> SplitBanks | None:
+        """The extension the decode kernels read past split_slot, under split banks."""
+        if not self.split_slot:
+            return None
+        return SplitBanks(
+            self.split_slot, self.ext if self.is_decode_pool else self.ext_placeholders
+        )
+
+    def bound_banks(self) -> list[mx.array]:
+        """The banks a decode graph binds: the base banks, then under split banks the extension
+        or its placeholders."""
+        banks = list(self.banks.values())
+        split = self.split_banks()
+        return banks if split is None else banks + list(split.ext.values())
+
+    def set_decode_pool(self, decode: bool) -> list[float]:
+        """Elastic: map the banks at the decode or the prefill length while the GPU is idle. A
+        shrink drops the decode-only slots' experts; a grow takes those slots back empty.
+        Returns the seconds it took to free the old mapping, advise, map and attach the new."""
+        elastic = self.elastic
+        assert elastic is not None and decode != self.is_decode_pool
+        layout = elastic.layout(decode)
+        if self.split_slot:
+            return self.set_split_pool(decode)
+        times = [time.perf_counter()]
+        if not decode:
+            self.service.set_pool_end(0, layout.num_slots)
+        # One mapping at a time, so MLX counts and keeps resident the banks once.
+        self.service.set_banks([])
+        self.banks, self.pool_banks = {}, []
+        times.append(time.perf_counter())
+        elastic.advise_extra(is_reusable=not decode)
+        times.append(time.perf_counter())
+        self.banks = elastic.arrays(decode)
+        times.append(time.perf_counter())
+        self.service.set_banks(list(self.banks.values()))
+        if decode:
+            self.service.set_pool_end(0, layout.num_slots)
+        self.slot_layout = layout
+        self.cache_size = layout.num_slots
+        self.pool_banks = self.map_pool_banks()
+        self.is_decode_pool = decode
+        times.append(time.perf_counter())
+        return [end - begin for begin, end in zip(times, times[1:])]
+
+    def set_split_pool(self, decode: bool) -> list[float]:
+        """set_decode_pool over split banks: the base banks stay mapped; a shrink frees the
+        extension before its pages are advised reclaimable, a grow maps it anew."""
+        elastic = self.elastic
+        assert elastic is not None
+        layout = elastic.layout(decode)
+        base = list(self.banks.values())
+        times = [time.perf_counter()]
+        if not decode:
+            self.service.set_pool_end(0, layout.num_slots)
+            self.service.set_banks(base, list(layout.bank_bytes.values()))
+            self.ext = {}
+        times.append(time.perf_counter())
+        elastic.advise_extra(is_reusable=not decode)
+        times.append(time.perf_counter())
+        if decode:
+            self.ext = elastic.ext_banks()
+        times.append(time.perf_counter())
+        if decode:
+            self.service.set_banks(base, list(layout.bank_bytes.values()))
+            self.service.set_pool_end(0, layout.num_slots)
+        self.slot_layout = layout
+        self.cache_size = layout.num_slots
+        self.is_decode_pool = decode
+        times.append(time.perf_counter())
+        return [end - begin for begin, end in zip(times, times[1:])]
+
+    def start_warm_fill(self) -> int:
+        """Elastic, after a grow: read the last prefill's most routed absent experts into the
+        decode-only slots in the background; returns how many. With a decode refill planned,
+        the refill reads them instead, after its own plan (start_refill)."""
+        elastic = self.elastic
+        assert elastic is not None and self.is_decode_pool
+        flat_ids = elastic.warm_order(self.prefill_counts, np.array(self.slot_of))
+        if self.refill_experts and self.refill_routing:
+            self.warm_tail = flat_ids
+            return len(flat_ids)
+        if flat_ids:
+            self.service.warm_fill(
+                flat_ids, 0, elastic.prefill.num_slots, self.step, elastic.settings.warm_reads
+            )
+        return len(flat_ids)
 
     def layer_banks(self, layer_id: int) -> dict[str, mx.array]:
         """Role -> the [num_slots, ...] rows of the layer's pool, which its lookups' slots
@@ -316,6 +466,9 @@ class OffloadMoeCache:
             # back to recency.
             self.service.reset_scores()
         if batch.is_decode:
+            # Elastic: the refill waits for the grow, so a short reply's misses read alone.
+            if self.refill_routing and (self.elastic is None or self.is_decode_pool):
+                self.start_refill()
             self.begin_lookups("decode", batch.size)
         elif self.prefill_overlap and (
             batch.num_tokens >= self.prefill_overlap_min_tokens
@@ -465,7 +618,17 @@ class OffloadMoeCache:
         id by default."""
         step = layer_id if step is None else step
         ids = np.array(topk_ids)
+        if self.refill_experts:
+            tail = ids[: self.prefill_tokens][-self.refill_tokens :]
+            previous = self.refill_routing.get(layer_id)
+            if previous is not None and tail.shape[0] < self.refill_tokens:
+                tail = np.concatenate([previous, tail])[-self.refill_tokens :]
+            self.refill_routing[layer_id] = tail
         routed = np.unique(ids)
+        if self.elastic is not None:
+            if step == 0 or self.prefill_counts is None:
+                self.prefill_counts = np.zeros((self.num_layers, self.num_experts), np.int64)
+            self.prefill_counts[layer_id] = np.bincount(ids.ravel(), minlength=self.num_experts)
         self.service.route_prefill_layer(layer_id, routed.tolist(), step % 2)
         resident = routed[self.prefill_slot_maps.pop(step)[routed] >= 0]
         if self.prefill_tokens < self.resident_first_tokens and 0 < resident.size < routed.size:
@@ -512,7 +675,38 @@ class OffloadMoeCache:
     def fill_initial(self) -> None:
         """Fill every pool with its layers' most routed experts (the lowest-numbered without a
         hot-expert table)."""
-        self.service.fill_initial(initial_experts(self.slot_layout, self.expert_counts))
+        self.refill_routing = {}
+        self.warm_tail = []
+        self.service.fill_initial(initial_experts(self.fill_layout, self.expert_counts))
+
+    def start_refill(self) -> None:
+        """The first decode after an overlap prefill: plan each layer's refill from its prompt
+        tail's routing and start its reads (DECODE_REFILL_TOKENS)."""
+        routing, self.refill_routing = self.refill_routing, {}
+        tail, self.warm_tail = self.warm_tail, []
+        half_life = max(1.0, self.refill_tokens / 4)
+        plan: list[list[int]] = [[] for _ in range(self.num_layers)]
+        for layer_id, ids in routing.items():
+            if ids.size == 0:
+                continue
+            age = np.arange(ids.shape[0] - 1, -1, -1)
+            weights = np.repeat(0.5 ** (age / half_life), ids.shape[1])
+            score = np.bincount(ids.ravel(), weights=weights, minlength=self.num_experts)
+            # The last prompt token's experts lead.
+            score[ids[-1]] += score.sum()
+            order = np.argsort(-score, kind="stable")[: self.refill_experts]
+            plan[layer_id] = order[score[order] > 0].tolist()
+        # The prefill's MoE may still read the slots the refill takes: its command buffers end
+        # first. The decode is not submitted yet, so no lookup runs meanwhile.
+        mx.synchronize()
+        if tail:
+            # Elastic grow: the plan takes victims first (the new empty slots lead the victim
+            # order), then the warm order's other absent experts fill the decode-only slots
+            # left, evicting nothing. Every read is mapped only inside a lookup's serve.
+            assert self.elastic is not None
+            self.service.refill(plan, DECODE_REFILL_GROUP, tail, self.elastic.prefill.num_slots)
+        else:
+            self.service.refill(plan, DECODE_REFILL_GROUP)
 
     def ensure_experts(self, layer_id: int, expert_ids: list[int], step: int) -> list[int]:
         """The slot of each of the layer's distinct experts at step (from 1); the misses are
@@ -558,9 +752,9 @@ class OffloadMoeCache:
         self.service.wait_prefill_layer(layer_id, (layer_id if step is None else step) % 2)
 
     def graph_externals(self) -> list[mx.array]:
-        """The banks and slot_of, which a graph binds in place and the CPU writes, and any pair
-        tables."""
-        return [*self.banks.values(), self.slot_of, *(self.pairs or [])]
+        """The banks (under split banks, the extension too) and slot_of, which a graph binds in
+        place and the CPU writes, and any pair tables."""
+        return [*self.bound_banks(), self.slot_of, *(self.pairs or [])]
 
     def table_arrays(self) -> list[mx.array]:
         """mailbox, last_use and hit_stats: the lookups update them in place, so a graph
@@ -636,4 +830,5 @@ __all__ = [
     "IssuedLookup",
     "MoeForwardMode",
     "OffloadMoeCache",
+    "SplitBanks",
 ]

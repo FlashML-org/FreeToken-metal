@@ -30,6 +30,7 @@ from ftmetal.kernel.moe.affine.affine_gather_qmv_pair_codes import (
     affine_gather_qmv_pair_codes,
 )
 from ftmetal.kernel.moe.affine.affine_glu_pending import ExpertScales, PairCodeScales
+from ftmetal.kernel.moe.affine.split_banks import check_ext, split_source
 
 # Output rows per threadgroup; its simdgroups are the token's top_k pairs.
 ROWS_PER_THREADGROUP = 4
@@ -76,27 +77,35 @@ SHARED_ADDS: dict[SharedAdd, tuple[str, str, tuple[str, ...]]] = {
 }
 
 
-def combine_kernel(is_pair_codes: bool, shared_add: SharedAdd) -> MetalKernel:
-    """The kernel over one scale source and one way to add the shared expert."""
+def combine_kernel(is_pair_codes: bool, shared_add: SharedAdd, is_split: bool) -> MetalKernel:
+    """The kernel over one scale source and one way to add the shared expert, over elastic
+    split banks (split_banks.py) when is_split."""
     output, suffix, shared_names = SHARED_ADDS[shared_add]
     scale_names = ["codes", "pairs"] if is_pair_codes else ["scales", "biases"]
     source = SOURCE.replace("{{SCALES}}", PAIR_CODE_SCALES if is_pair_codes else AFFINE_SCALES)
     source = source.replace("{{OUTPUT}}", output)
     name = "affine_down_combine" + ("_pair_codes" if is_pair_codes else "")
+    ext_names: list[str] = []
+    if is_split:
+        banks = ["w", "codes"] if is_pair_codes else ["w", "scales", "biases"]
+        source = split_source(source, "const int slot = slots[pair];", banks, len(banks))
+        ext_names = [f"{bank}_ext" for bank in banks]
+        suffix += "_split"
     return metal_kernel(
         name=name + suffix,
-        input_names=["act", "w", *scale_names, "slots", "weights", *shared_names],
+        input_names=["act", "w", *scale_names, "slots", "weights", *shared_names, *ext_names],
         output_names=["out"],
         source=source,
         header=HEADER,
     )
 
 
-# (pair codes, shared add) -> kernel.
+# (pair codes, shared add, split banks) -> kernel.
 KERNELS = {
-    (is_pair_codes, shared_add): combine_kernel(is_pair_codes, shared_add)
+    (is_pair_codes, shared_add, is_split): combine_kernel(is_pair_codes, shared_add, is_split)
     for is_pair_codes in (False, True)
     for shared_add in SHARED_ADDS
+    for is_split in (False, True)
 }
 # shared add -> affine_down_combine_gathered.
 GATHERED_KERNELS = {
@@ -122,11 +131,14 @@ def affine_down_combine(
     bits: int,
     shared: mx.array | None = None,
     shared_gate: mx.array | None = None,
+    ext: tuple[mx.array, ...] | None = None,
+    split_slot: int = 0,
 ) -> mx.array:
     """The routed experts' output [T, H] in act's dtype: act [T, top_k, 1, I] through the down
     bank w [S, H, I * bits / 32] uint32 and its scales at slots int32 [T, top_k], summed by
     weights [T, top_k] in act's dtype; plus shared [T, H] when given, gated by
-    sigmoid(shared_gate [T, 1]) when that is given too (both in act's dtype)."""
+    sigmoid(shared_gate [T, 1]) when that is given too (both in act's dtype). ext: elastic split
+    banks' (w, codes) or (w, scales, biases) of the slots from split_slot on."""
     tokens, top_k, _, intermediate_size = act.shape
     num_slots, hidden_size, words = w.shape
     assert act.dtype in (mx.float32, mx.float16, mx.bfloat16), act.dtype
@@ -192,6 +204,8 @@ def affine_down_combine(
             group_size=group_size,
             bits=bits,
             code_bits=scales.code_bits,
+            ext=None if ext is None else (ext[0], ext[1]),
+            split_slot=split_slot,
         )
         (out,) = GATHERED_KERNELS[shared_add](
             inputs=[y, weights, *shared_inputs],
@@ -202,9 +216,17 @@ def affine_down_combine(
             output_dtypes=[act.dtype],
         )
         return out
-    kernel = KERNELS[(isinstance(scales, PairCodeScales), shared_add)]
+    kernel = KERNELS[(isinstance(scales, PairCodeScales), shared_add, ext is not None)]
+    ext_inputs: list[mx.array] = []
+    if ext is not None:
+        bank_inputs = (
+            [w, scale_inputs[0]] if isinstance(scales, PairCodeScales) else [w, *scale_inputs]
+        )
+        check_ext(ext, bank_inputs, split_slot)
+        ext_inputs = list(ext)
+        template.append(("SPLIT_SLOT", split_slot))
     (out,) = kernel(
-        inputs=[act, w, *scale_inputs, slots, weights, *shared_inputs],
+        inputs=[act, w, *scale_inputs, slots, weights, *shared_inputs, *ext_inputs],
         template=template,
         grid=(SIMD_WIDTH * (hidden_size // ROWS_PER_THREADGROUP), top_k, tokens),
         threadgroup=(SIMD_WIDTH, top_k, 1),

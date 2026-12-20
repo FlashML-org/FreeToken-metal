@@ -91,16 +91,43 @@ class SlotLru {
   void release_held(int32_t slot) {
     is_held_[slot] = 0;
   }
+  int32_t slot_of(int32_t flat_id) const {
+    return slot_of_data_[flat_id];
+  }
   int32_t pool_of_layer(int layer_id) const {
     return layer_pools_[layer_id];
   }
   int32_t pool_slots(int32_t pool) const {
-    return pool_bounds_[pool + 1] - pool_bounds_[pool];
+    return pool_ends_[pool] - pool_bounds_[pool];
+  }
+  int32_t pool_end(int32_t pool) const {
+    return pool_ends_[pool];
+  }
+
+  // Elastic pools: the pool's slots in use become [its first slot, end), end within its capacity
+  // and past its volatile slots; a shrink empties the slots it gives up, none of them held.
+  void set_pool_end(int32_t pool, int32_t end);
+  // Hold a free slot of the pool in [from, end) that no step used, or -1 when there is none.
+  int32_t claim_unused_slot(int32_t pool, int32_t from);
+  // Map flat_id into the held slot its row was read into, used at step; false (the slot left
+  // held) when the expert became resident meanwhile.
+  bool place_held(int32_t slot, int32_t flat_id, uint32_t step);
+  int32_t num_pools() const {
+    return static_cast<int32_t>(pool_bounds_.size()) - 1;
+  }
+  bool is_resident(int32_t flat_id) const {
+    return slot_of_data_[flat_id] >= 0;
   }
 
   // LRFU (lrfu_half_life > 0): forget the use counts, each slot scoring as if used once at its
   // last use (LRU's order until it is used again).
   void reset_scores();
+
+  // Decode refill (ExpertService::refill): up to count slots of the pool in use in victim order,
+  // skipping held slots and those holding a flat id marked in is_protected; each is emptied
+  // and held until place_held. Only while no step runs.
+  std::vector<int32_t>
+  take_victims(int32_t pool, int64_t count, const std::vector<uint8_t>& is_protected);
 
  private:
   // Victim order: least recently used first, then a free slot (flat id -1), then the lowest
@@ -120,6 +147,8 @@ class SlotLru {
   int buffer_size_;
   std::vector<int32_t> layer_pools_;
   std::vector<int32_t> pool_bounds_;
+  // Each pool's end in use (set_pool_end), its capacity bound by default.
+  std::vector<int32_t> pool_ends_;
   std::vector<int32_t> pool_volatile_;
   mx::array slot_of_;
   mx::array last_use_;

@@ -37,7 +37,7 @@ from ftmetal.kernel.moe.affine.affine_glu_pending import (
 )
 from ftmetal.layers.quantization.config import AffineScheme
 from ftmetal.layers.quantization.moe import AffineMoEMethod, SharedExpertForward
-from ftmetal.moe.offload_cache import IssuedLookup
+from ftmetal.moe.offload_cache import IssuedLookup, SplitBanks
 
 
 class PendingOutputs(NamedTuple):
@@ -78,9 +78,24 @@ def apply_pending(
     topk_weights: mx.array,
     lookup: IssuedLookup,
     shared_expert: SharedExpertForward | None,
+    split: SplitBanks | None = None,
 ) -> PendingOutputs:
     """method.apply_slots of x [T, H] over the issued lookup's slots in banks (the layer's pool
-    rows and resident arrays), plus the shared expert's output when given."""
+    rows and resident arrays), plus the shared expert's output when given. split: elastic split
+    banks, the pool's slots from split.split_slot on in split.ext."""
+
+    def ext(projection: str) -> tuple[mx.array, ...] | None:
+        """The projection's extension banks in the kernels' order, under split banks."""
+        if split is None:
+            return None
+        if f"{projection}.codes" in banks:
+            names = ["weight", "codes"]
+        else:
+            names = ["weight", "scales", "biases"]
+        return tuple(split.ext[f"{projection}.{name}"] for name in names)
+
+    split_slot = 0 if split is None else split.split_slot
+    gate_up_ext, down_ext = ext("gate_up_proj"), ext("down_proj")
 
     def expert_scales(projection: str) -> ExpertScales:
         if f"{projection}.codes" in banks:
@@ -107,6 +122,8 @@ def apply_pending(
             bits=gate_up_scheme.bits,
             code_bits=gate_up_scales.code_bits,
             skip_pending=True,
+            ext=gate_up_ext,
+            split_slot=split_slot,
         )
     else:
         gate_up_resident = affine_gather_qmv(
@@ -117,6 +134,8 @@ def apply_pending(
             lookup.slots,
             group_size=gate_up_scheme.group_size,
             bits=gate_up_scheme.bits,
+            ext=gate_up_ext,
+            split_slot=split_slot,
         )
     if shared_expert is None:
         shared = shared_gate = None
@@ -146,6 +165,8 @@ def apply_pending(
         group_size=gate_up_scheme.group_size,
         bits=gate_up_scheme.bits,
         activation=activation,
+        ext=gate_up_ext,
+        split_slot=split_slot,
     )
     out = affine_down_combine(
         act,
@@ -157,6 +178,8 @@ def apply_pending(
         bits=down_scheme.bits,
         shared=shared,
         shared_gate=shared_gate,
+        ext=down_ext,
+        split_slot=split_slot,
     )
     return PendingOutputs(out, slots, mailbox)
 

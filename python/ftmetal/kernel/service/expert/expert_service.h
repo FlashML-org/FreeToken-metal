@@ -95,6 +95,10 @@ struct ExpertServiceStats {
   int64_t victim_bytes = 0;
   // Of those, the bytes wired (anonymous memory).
   int64_t victim_locked_bytes = 0;
+  // The warm fill's experts mapped, read but not mapped, and bytes read; not in the counts above.
+  int64_t warm_placed = 0;
+  int64_t warm_discarded = 0;
+  int64_t warm_bytes_read = 0;
 };
 
 // A read from the checkpoint failed; the cache maps slots whose rows are incomplete.
@@ -119,6 +123,8 @@ struct ReadBatch {
   // and submit leaves its fills, (segment index, expert), to held_fills.
   std::atomic<bool> is_held{false};
   std::vector<std::pair<int64_t, int32_t>> held_fills;
+  // A warm fill's: its reads wait behind every other read (ExpertService::work).
+  bool is_warm = false;
 };
 
 // A layer whose stored segments lie, for every expert, inside one record of one file (a
@@ -201,7 +207,8 @@ class ExpertService {
       VictimMemory victim_memory = VictimMemory::Purgeable,
       std::vector<int32_t> pool_spares = {},
       double lrfu_half_life = 0,
-      int64_t ssd_keepalive_us = 0);
+      int64_t ssd_keepalive_us = 0,
+      std::vector<int64_t> bank_bytes = {});
   ~ExpertService();
 
   ExpertService(const ExpertService&) = delete;
@@ -241,6 +248,23 @@ class ExpertService {
   // Wait for the layer's prefill buffer reads.
   void wait_prefill_layer(int layer_id, int buffer_id = -1);
 
+  // Decode refill (FTMETAL_DECODE_REFILL), once a prefill's GPU work is done and before its
+  // decode: plan[layer] lists the experts decode is likely to need, most likely first. The
+  // absent ones the victim cache does not hold are read in the background, a group of ranks of
+  // every layer at a time, into slots taken in victim order that hold no planned expert, at
+  // most half of each pool. A slot is held while read and mapped only once its read is done,
+  // by the next lookup request (serve: the GPU asked for none of them), or as the load of a
+  // miss on its expert, which waits for that read instead of reading again: outputs never see
+  // a partial row. tail (an elastic grow's warm order, flat ids): after the plan, its absent
+  // unplanned experts are read the same way into the pool's unused slots from tail_from on,
+  // evicting nothing. Returns the reads submitted; a refill or warm fill still running is
+  // stopped first.
+  int64_t refill(
+      const std::vector<std::vector<int32_t>>& plan,
+      int group,
+      const std::vector<int32_t>& tail = {},
+      int32_t tail_from = 0);
+
   ExpertServiceStats stats();
 
   // Keep the coordinator spinning, instead of dozing, until 50 ms after the later of now and
@@ -254,6 +278,23 @@ class ExpertService {
   // Answer a waiting lookup with SHUTDOWN and refuse later ones, then stop the threads.
   void shutdown();
 
+  // Elastic pools, no victim cache. set_banks: the same banks (same data pointers) as arrays of
+  // another length covering the slots in use, or with bank_bytes, each bank's slot bytes from its
+  // data where its host memory runs on past its array; empty detaches them until the next call.
+  // set_pool_end: the pool's slots in use become [its first slot, end).
+  void set_banks(std::vector<mx::array> banks, std::vector<int64_t> bank_bytes = {});
+  void set_pool_end(int32_t pool, int32_t end);
+  // Read flat_ids, in order, into the pool's unused slots from slot from on, on a thread of its
+  // own, at most max_in_flight reads at once and only while no miss waits. A read row is mapped,
+  // as used at step, by the next lookup request (serve). Replaces a running fill.
+  void warm_fill(
+      std::vector<int32_t> flat_ids,
+      int32_t pool,
+      int32_t from,
+      uint32_t step,
+      int max_in_flight);
+  // Stop the warm fill and free the slots of its unmapped reads.
+  void stop_warm_fill();
   // For tests: discard the victim cache's bytes as memory pressure would, and the flat ids it
   // holds.
   void purge_victim_cache();
@@ -273,19 +314,21 @@ class ExpertService {
   void watch();
   // Read loads (expert, slot) into slots, or (expert, row) into prefill buffer buffer, and run
   // copies (victim cache copy tasks) with them.
+  // is_background: behind every other read, on at most max_background_ threads at once.
   void submit(
       ReadBatch& batch,
       int layer_id,
       const std::vector<ExpertLoad>& loads,
       int buffer = -1,
-      std::vector<ReadTask> copies = {});
+      std::vector<ReadTask> copies = {},
+      bool is_background = false);
   void finish_buffer(PrefillBuffer& buffer, int64_t wait_ns);
   // Reset the batch for loads (expert, slot or row) of the layer into buffer (-1: slots).
   void
   begin_batch(ReadBatch& batch, int layer_id, const std::vector<ExpertLoad>& loads, int buffer);
   // Fill the rows of the batch's experts' segments the checkpoint does not store.
   void fill_rows(const ReadBatch& batch);
-  void enqueue(ReadBatch& batch, std::vector<ReadTask> tasks);
+  void enqueue(ReadBatch& batch, std::vector<ReadTask> tasks, bool is_background = false);
   // Queue the buffer's loads of these experts in order, its victim cache copies first.
   void queue_prefill_experts(PrefillBuffer& buffer, const std::vector<int32_t>& experts);
   void work(int thread_index);
@@ -318,12 +361,19 @@ class ExpertService {
   void try_finish_deferred_stores();
   // Finish the deferred stores and give the spares back (before a prefill or a fill).
   void release_spares();
+  // Refill (call_mutex_ held): map every refill whose reads are done at step; drop the reads
+  // not begun, wait for the others and free the slots of whatever is not mapped.
+  void publish_done_refills(uint32_t step);
+  void drop_refills();
 
   SlotLru lru_;
   int num_layers_;
   int num_experts_;
   std::vector<mx::array> banks_;
   std::vector<uint8_t*> bank_data_;
+  // Each bank's bytes from its data that hold slots: its array's, or more where the bank's host
+  // memory runs on past the array (elastic split banks).
+  std::vector<int64_t> bank_bytes_;
   // [num_layers][num_banks] (slot 0's row offset, row bytes), flat.
   std::vector<int64_t> destinations_;
   std::vector<int64_t> buffer_bytes_;
@@ -350,10 +400,24 @@ class ExpertService {
   std::vector<std::pair<int32_t, int32_t>> pending_stores_;
   std::vector<int32_t> pending_slot_of_;
   std::atomic<bool> has_pending_stores_{false};
+  // Decode refill: its reads by (layer, group of ranks), each one's loads (expert, held slot)
+  // and whether it is mapped; each flat id's refill read (-1: none). Shared: a miss that
+  // joined a read waits for it after refills_ may have been cleared.
+  struct Refill {
+    std::shared_ptr<ReadBatch> batch;
+    std::vector<ExpertLoad> loads;
+    bool is_published = false;
+  };
+  std::vector<Refill> refills_;
+  std::vector<int32_t> refill_of_;
 
   std::mutex queue_mutex_;
   std::condition_variable queue_ready_;
   std::deque<ReadTask> queue_;
+  // The refill's reads, taken when queue_ is empty by at most max_background_ threads.
+  std::deque<ReadTask> background_;
+  int background_running_ = 0;
+  int max_background_ = 1;
   bool is_stopping_ = false;
   bool is_paused_ = false;
   std::vector<std::unique_ptr<uint8_t, void (*)(void*)>> staging_;
@@ -386,6 +450,24 @@ class ExpertService {
   std::mutex keepalive_mutex_;
   std::condition_variable keepalive_wake_;
   void keep_ssd_awake(int64_t interval_us);
+  // queue_mutex_ guards warm_queue_, warm_in_flight_ and warm_limit_; call_mutex_ warm_read_.
+  void warm_loop();
+  void cancel_warm_reads();
+  // Map the warm reads done (call_mutex_ held), but those of the request's experts: the GPU
+  // found them absent, so they stay misses.
+  void publish_warm(int layer_id, const std::vector<int32_t>& expert_ids);
+  // Done warm reads not yet mapped: (flat id, held slot).
+  std::vector<std::pair<int32_t, int32_t>> warm_read_;
+  std::thread warm_thread_;
+  std::atomic<bool> is_stopping_warm_{false};
+  std::vector<int32_t> warm_ids_;
+  int32_t warm_pool_ = 0;
+  int32_t warm_from_ = 0;
+  uint32_t warm_step_ = 0;
+  ReadBatch warm_batch_;
+  std::deque<ReadTask> warm_queue_;
+  int warm_in_flight_ = 0;
+  int warm_limit_ = 0;
   std::once_flag shutdown_once_;
 };
 
