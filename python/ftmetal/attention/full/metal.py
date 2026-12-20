@@ -1,12 +1,8 @@
-"""Full and sliding-window attention on the paged Metal kernels: flash_decode for
-decode, flash_prefill for prefill.
+"""Metal attention: flash_decode for single queries, MLX SDPA for causal prefill.
 
-Both attend straight over the pool through the page table: store_kv has already written
-this step's keys, and seq_lens counts them. A window row starts at the oldest key its
-queries see, so decode reads the whole row and prefill masks within it. A prefill
-batch's flash_prefill tiles are planned once in prepare_metadata and shared by every
-layer of the type. Both kernels take a bias by distance and each query's own sinks
-(attention/full/rel_bias.py is their MLX oracle).
+SDPA gathers only the cached prefix and appends the current keys and values.
+Windows, sinks, relative bias and bidirectional blocks keep flash_prefill, which
+reads the whole sequence through the page table after store_kv.
 """
 
 from __future__ import annotations
@@ -17,11 +13,32 @@ import mlx.core as mx
 import numpy as np
 
 from ftmetal.attention.full.common import FullAttnBackend, FullAttnMetadata
+from ftmetal.attention.full.mlx import FullAttnMLXBackend
 from ftmetal.core import Batch
+from ftmetal.env import read_env
 from ftmetal.kernel.attention.mha.mha_decode import flash_decode
 from ftmetal.kernel.attention.mha.mha_prefill import PrefillTiles, flash_prefill, prefill_tiles
 from ftmetal.kvcache.base import BasePool
 from ftmetal.models.config import KVCacheGroupSpec, ModelConfig
+
+
+def prefill_on_sdpa() -> bool:
+    """FTMETAL_PREFILL_ATTENTION: sdpa (default) or flash for ordinary causal prefill."""
+    value = read_env("PREFILL_ATTENTION") or "sdpa"
+    if value not in ("sdpa", "flash"):
+        raise ValueError(f"FTMETAL_PREFILL_ATTENTION must be sdpa or flash, got {value!r}")
+    return value == "sdpa"
+
+
+def fused_sdpa(q: mx.array, keys: mx.array, values: mx.array, scale: float) -> mx.array:
+    """Causal SDPA [1, H, T, D] on the fused kernel, which never builds the score matrix (MLX's
+    heuristic picks the unfused one for short chunks at D 256); the unfused one where none fits."""
+    try:
+        return mx.fast.scaled_dot_product_attention(
+            q, keys, values, scale=scale, mask="causal", force_fused=True
+        )
+    except (ValueError, RuntimeError):
+        return mx.fast.scaled_dot_product_attention(q, keys, values, scale=scale, mask="causal")
 
 
 @dataclass
@@ -43,6 +60,9 @@ class FullAttnMetalBackend(FullAttnBackend):
     ) -> None:
         super().__init__(config, spec, kvcache, page_table, page_size)
         self.num_kv_heads = spec.num_kv_heads
+        self.prefill_on_sdpa = prefill_on_sdpa()
+
+    token_slots = FullAttnMLXBackend.token_slots
 
     def prepare_metadata(self, batch: Batch) -> None:
         super().prepare_metadata(batch)
@@ -84,6 +104,16 @@ class FullAttnMetalBackend(FullAttnBackend):
                 sinks,
                 rel_bias,
             )
+        elif (
+            self.prefill_on_sdpa
+            # D512 BF16 SDPA exceeds the FP32 error bound on mixed-length prefill.
+            and not (q.shape[-1] == 512 and q.dtype == mx.bfloat16)
+            and rel_bias is None
+            and sinks is None
+            and self.sliding_window is None
+            and metadata.block_ends is None
+        ):
+            return self.prefill_sdpa(q, k, v, layer_id, metadata)
         else:
             assert isinstance(metadata, MetalAttnMetadata) and metadata.prefill_tiles is not None
             return flash_prefill(
@@ -99,6 +129,32 @@ class FullAttnMetalBackend(FullAttnBackend):
                 sinks=sinks,
                 rel_bias=rel_bias,
             )
+
+    def prefill_sdpa(
+        self, q: mx.array, k: mx.array, v: mx.array, layer_id: int, metadata: FullAttnMetadata
+    ) -> mx.array:
+        """Each request's chunk over its cached prefix (gathered from the pool) and its own keys."""
+        k_cache = self.kvcache.k_cache(layer_id)
+        v_cache = self.kvcache.v_cache(layer_id)
+        outputs = []
+        start = 0
+        for i, extend_len in enumerate(metadata.extend_lens_host):
+            cached_len = metadata.cached_lens_host[i]
+            keys = k[start : start + extend_len]
+            values = v[start : start + extend_len]
+            if cached_len > 0:
+                prefix = self.token_slots(metadata)[i, :cached_len]
+                keys = mx.concatenate([k_cache[prefix], keys])
+                values = mx.concatenate([v_cache[prefix], values])
+            out = fused_sdpa(
+                q[start : start + extend_len].transpose(1, 0, 2)[None],
+                keys.transpose(1, 0, 2)[None],
+                values.transpose(1, 0, 2)[None],
+                self.scale,
+            )
+            outputs.append(out[0].transpose(1, 0, 2))
+            start += extend_len
+        return mx.concatenate(outputs) if len(outputs) > 1 else outputs[0]
 
 
 __all__ = ["FullAttnMetalBackend", "MetalAttnMetadata"]
