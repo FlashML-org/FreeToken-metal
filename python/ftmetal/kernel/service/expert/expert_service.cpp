@@ -264,6 +264,9 @@ ExpertService::ExpertService(
   spares_.resize(pool_bounds.size() - 1);
   can_claim_spares_.assign(pool_bounds.size() - 1, 1);
   pending_slot_of_.assign(static_cast<size_t>(num_layers) * num_experts, -1);
+  refill_of_.assign(static_cast<size_t>(num_layers) * num_experts, -1);
+  // The refill's reads leave the other half of the IO threads to decode misses.
+  max_background_ = std::max(1, io_threads / 2);
   if (victim_cache_bytes > 0) {
     // An entry holds a row of every bank, whose bytes a pool's layers share.
     std::vector<int64_t> entry_bytes(num_pools, 0);
@@ -453,7 +456,8 @@ void ExpertService::submit(
     int layer_id,
     const std::vector<ExpertLoad>& loads,
     int buffer,
-    std::vector<ReadTask> copies) {
+    std::vector<ReadTask> copies,
+    bool is_background) {
   begin_batch(batch, layer_id, loads, buffer);
   bool is_held = batch.is_held.load(std::memory_order_relaxed);
   const RecordLayout& record = records_[layer_id];
@@ -528,7 +532,7 @@ void ExpertService::submit(
       first = last;
     }
   }
-  enqueue(batch, std::move(tasks));
+  enqueue(batch, std::move(tasks), is_background);
 }
 
 void ExpertService::begin_batch(
@@ -561,7 +565,7 @@ void ExpertService::fill_rows(const ReadBatch& batch) {
   }
 }
 
-void ExpertService::enqueue(ReadBatch& batch, std::vector<ReadTask> tasks) {
+void ExpertService::enqueue(ReadBatch& batch, std::vector<ReadTask> tasks, bool is_background) {
   if (tasks.empty()) {
     return;
   }
@@ -569,7 +573,8 @@ void ExpertService::enqueue(ReadBatch& batch, std::vector<ReadTask> tasks) {
   batch.remaining.fetch_add(static_cast<int64_t>(tasks.size()), std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
-    queue_.insert(queue_.end(), tasks.begin(), tasks.end());
+    std::deque<ReadTask>& queue = is_background ? background_ : queue_;
+    queue.insert(queue.end(), tasks.begin(), tasks.end());
   }
   queue_ready_.notify_all();
 }
@@ -612,14 +617,22 @@ void ExpertService::work(int thread_index) {
   uint8_t* staging = staging_[thread_index].get();
   for (;;) {
     ReadTask task;
+    bool is_background = false;
     {
       std::unique_lock<std::mutex> lock(queue_mutex_);
-      queue_ready_.wait(lock, [this] { return is_stopping_ || (!is_paused_ && !queue_.empty()); });
+      queue_ready_.wait(lock, [this] {
+        return is_stopping_ ||
+            (!is_paused_ &&
+             (!queue_.empty() || (!background_.empty() && background_running_ < max_background_)));
+      });
       if (is_stopping_) {
         return;
       }
-      task = queue_.front();
-      queue_.pop_front();
+      is_background = queue_.empty();
+      std::deque<ReadTask>& queue = is_background ? background_ : queue_;
+      task = queue.front();
+      queue.pop_front();
+      background_running_ += is_background;
     }
     if (task.entry != nullptr) {
       copy_entry(task.entry, task.batch->layer_id, task.batch->buffer, task.index, task.is_store);
@@ -627,6 +640,13 @@ void ExpertService::work(int thread_index) {
       read(task, staging);
     }
     task.batch->remaining.fetch_sub(1, std::memory_order_release);
+    if (is_background) {
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        --background_running_;
+      }
+      queue_ready_.notify_one();
+    }
   }
 }
 
@@ -824,6 +844,7 @@ void ExpertService::finish_buffer(PrefillBuffer& buffer, int64_t wait_ns) {
 void ExpertService::fill_initial(const std::vector<int32_t>& flat_ids) {
   std::lock_guard<std::mutex> lock(call_mutex_);
   check_healthy();
+  drop_refills();
   release_spares();
   for (PrefillBuffer& buffer : buffers_) {
     if (!buffer.is_waited) {
@@ -886,18 +907,60 @@ ExpertService::serve(int layer_id, const std::vector<int32_t>& expert_ids, uint3
       }
     }
   }
+  // A miss on an expert the refill is reading takes that read (moved ahead of the background)
+  // and its slot instead of reading it again: it stays a load, as the GPU found it absent.
+  // The other finished refill reads are mapped; the GPU asked for none of them.
+  std::vector<std::pair<int32_t, int32_t>> joined;
+  std::vector<std::shared_ptr<ReadBatch>> joined_batches;
+  if (!refills_.empty()) {
+    for (int32_t expert : expert_ids) {
+      int32_t flat_id = layer_id * num_experts_ + expert;
+      int32_t i = refill_of_[flat_id];
+      if (i < 0) {
+        continue;
+      }
+      Refill& refill = refills_[i];
+      auto load = std::find_if(refill.loads.begin(), refill.loads.end(), [expert](const auto& l) {
+        return l.first == expert;
+      });
+      joined.emplace_back(expert, load->second);
+      refill.loads.erase(load);
+      refill_of_[flat_id] = -1;
+      ReadBatch* batch = refill.batch.get();
+      if (std::find(joined_batches.begin(), joined_batches.end(), refill.batch) ==
+          joined_batches.end()) {
+        joined_batches.push_back(refill.batch);
+        std::lock_guard<std::mutex> queue_lock(queue_mutex_);
+        auto moved = std::stable_partition(
+            background_.begin(), background_.end(), [batch](const ReadTask& task) {
+              return task.batch == batch;
+            });
+        queue_.insert(queue_.begin(), background_.begin(), moved);
+        background_.erase(background_.begin(), moved);
+      }
+    }
+    if (!joined_batches.empty()) {
+      queue_ready_.notify_all();
+    }
+    publish_done_refills(step);
+  }
   SlotAssignment assignment;
   try {
     assignment = lru_.resolve(layer_id, expert_ids, step);
   } catch (const std::runtime_error&) {
     // The scheduler fits a step's experts to its pools counting every slot: the held ones
-    // (spares and deferred stores) go back, and the pool holds none until the next prefill.
+    // (refill reads, spares and deferred stores) go back, and the pool holds none until the
+    // next prefill.
     int32_t pool = lru_.pool_of_layer(layer_id);
-    if (!victims_ || (spares_[pool].empty() && pending_stores_.empty())) {
+    bool has_spares = victims_ && !(spares_[pool].empty() && pending_stores_.empty());
+    if (refills_.empty() && !has_spares) {
       throw;
     }
-    release_spares();
-    can_claim_spares_[pool] = 0;
+    drop_refills();
+    if (has_spares) {
+      release_spares();
+      can_claim_spares_[pool] = 0;
+    }
     assignment = lru_.resolve(layer_id, expert_ids, step);
   }
   int64_t num_loads = static_cast<int64_t>(assignment.loads.size());
@@ -906,16 +969,31 @@ ExpertService::serve(int layer_id, const std::vector<int32_t>& expert_ids, uint3
   if (num_loads == 0) {
     return assignment;
   }
+  // A joined expert moves from its victim slot, left free and unread, to its refill slot.
+  std::vector<ExpertLoad> to_read;
+  for (auto& load : assignment.loads) {
+    auto join = std::find_if(
+        joined.begin(), joined.end(), [&load](const auto& j) { return j.first == load.first; });
+    if (join == joined.end()) {
+      to_read.push_back(load);
+      continue;
+    }
+    int32_t victim = load.second;
+    lru_.move_load(victim, join->second);
+    lru_.release_held(victim);
+    std::replace(assignment.slots.begin(), assignment.slots.end(), victim, join->second);
+    load.second = join->second;
+  }
   stats_.requests[layer_id] += 1;
   auto started = std::chrono::steady_clock::now();
   if (!victims_) {
-    submit(ensure_batch_, layer_id, assignment.loads);
+    submit(ensure_batch_, layer_id, to_read);
   } else {
     // A read's or a hit's slot may be an evicted one: the reads' row writes wait for the
     // evicted rows to be stored, and the hits are copied in after.
     try {
       std::vector<std::pair<int32_t, int32_t>> hits;
-      std::vector<ExpertLoad> reads = split_victim_hits(layer_id, assignment.loads, hits);
+      std::vector<ExpertLoad> reads = split_victim_hits(layer_id, to_read, hits);
       ensure_batch_.is_held.store(true, std::memory_order_relaxed);
       submit(ensure_batch_, layer_id, reads);
       std::vector<int32_t>& spares = spares_[lru_.pool_of_layer(layer_id)];
@@ -990,6 +1068,14 @@ ExpertService::serve(int layer_id, const std::vector<int32_t>& expert_ids, uint3
       throw;
     }
   }
+  for (const std::shared_ptr<ReadBatch>& batch : joined_batches) {
+    wait_for(*batch);
+    if (!batch->error.empty()) {
+      fail(MailboxError::Io, batch->error);
+      wait_for(ensure_batch_);
+      throw ReadError(batch->error);
+    }
+  }
   wait_for(ensure_batch_);
   // The checkpoint's reads alone; a miss the victim cache served is no read.
   if (ensure_batch_.experts_read > 0) {
@@ -1024,6 +1110,8 @@ int ExpertService::prefill_buffer_id(int layer_id, int buffer_id, const char* wh
 void ExpertService::begin_prefill() {
   std::lock_guard<std::mutex> lock(call_mutex_);
   check_healthy();
+  // Refill slots may lie under the prefill buffers.
+  drop_refills();
   release_spares();
   for (PrefillBuffer& buffer : buffers_) {
     if (!buffer.is_waited) {
@@ -1251,6 +1339,139 @@ void ExpertService::wait_prefill_layer(int layer_id, int buffer_id) {
     buffer.layer_id = -1;
     throw std::runtime_error(buffer.batch->error);
   }
+}
+
+int64_t ExpertService::refill(const std::vector<std::vector<int32_t>>& plan, int group) {
+  std::lock_guard<std::mutex> lock(call_mutex_);
+  check_healthy();
+  if (plan.size() != static_cast<size_t>(num_layers_) || group < 1) {
+    throw std::invalid_argument(
+        "ExpertService.refill: the plan must list each layer's experts, group must be >= 1");
+  }
+  drop_refills();
+  for (const PrefillBuffer& buffer : buffers_) {
+    if (!buffer.is_waited) {
+      throw std::logic_error("ExpertService.refill: a prefill buffer is still being read");
+    }
+  }
+  if (victims_) {
+    // An expert is never both in a slot and in the victim cache: a deferred store's expert
+    // is stored now, and the victim cache's experts are left to its hits.
+    finish_deferred_stores();
+    has_pending_stores_.store(false, std::memory_order_relaxed);
+  }
+  // Every planned expert stays: none is a victim of another's read.
+  std::vector<uint8_t> is_protected(static_cast<size_t>(num_layers_) * num_experts_, 0);
+  size_t num_ranks = 0;
+  for (int layer_id = 0; layer_id < num_layers_; ++layer_id) {
+    for (int32_t expert : plan[layer_id]) {
+      if (expert < 0 || expert >= num_experts_) {
+        throw std::out_of_range(
+            "ExpertService.refill: expert " + std::to_string(expert) + " is out of range");
+      }
+      is_protected[layer_id * num_experts_ + expert] = 1;
+    }
+    num_ranks = std::max(num_ranks, plan[layer_id].size());
+  }
+  // The absent planned experts per pool, in read order: rank groups, then layers.
+  std::vector<std::vector<int32_t>> wanted(lru_.num_pools());
+  for (size_t first = 0; first < num_ranks; first += group) {
+    for (int layer_id = 0; layer_id < num_layers_; ++layer_id) {
+      const std::vector<int32_t>& experts = plan[layer_id];
+      for (size_t rank = first; rank < std::min(first + group, experts.size()); ++rank) {
+        int32_t flat_id = layer_id * num_experts_ + experts[rank];
+        if (!lru_.is_resident(flat_id) && !(victims_ && victims_->holds(flat_id))) {
+          wanted[lru_.pool_of_layer(layer_id)].push_back(flat_id);
+        }
+      }
+    }
+  }
+  // Each pool's victims go to its wanted experts in order; the rest are not read.
+  std::vector<int32_t> slot_of_wanted(static_cast<size_t>(num_layers_) * num_experts_, -1);
+  for (int32_t pool = 0; pool < lru_.num_pools(); ++pool) {
+    int64_t count =
+        std::min<int64_t>(static_cast<int64_t>(wanted[pool].size()), lru_.pool_slots(pool) / 2);
+    std::vector<int32_t> slots = lru_.take_victims(pool, count, is_protected);
+    for (size_t j = 0; j < slots.size(); ++j) {
+      slot_of_wanted[wanted[pool][j]] = slots[j];
+    }
+  }
+  // The evicted experts' rows are overwritten without a victim cache store: only speed changes.
+  int64_t num_reads = 0;
+  for (size_t first = 0; first < num_ranks; first += group) {
+    for (int layer_id = 0; layer_id < num_layers_; ++layer_id) {
+      const std::vector<int32_t>& experts = plan[layer_id];
+      std::vector<ExpertLoad> loads;
+      for (size_t rank = first; rank < std::min(first + group, experts.size()); ++rank) {
+        int32_t flat_id = layer_id * num_experts_ + experts[rank];
+        if (slot_of_wanted[flat_id] >= 0) {
+          loads.emplace_back(experts[rank], slot_of_wanted[flat_id]);
+          refill_of_[flat_id] = static_cast<int32_t>(refills_.size());
+        }
+      }
+      if (loads.empty()) {
+        continue;
+      }
+      std::sort(loads.begin(), loads.end());
+      num_reads += static_cast<int64_t>(loads.size());
+      refills_.push_back({std::make_shared<ReadBatch>(), loads});
+      submit(*refills_.back().batch, layer_id, loads, -1, {}, true);
+    }
+  }
+  return num_reads;
+}
+
+void ExpertService::publish_done_refills(uint32_t step) {
+  bool is_all_published = true;
+  for (Refill& refill : refills_) {
+    if (refill.is_published) {
+      continue;
+    }
+    const ReadBatch& batch = *refill.batch;
+    if (batch.remaining.load(std::memory_order_acquire) != 0) {
+      is_all_published = false;
+      continue;
+    }
+    for (const auto& [expert, slot] : refill.loads) {
+      int32_t flat_id = batch.layer_id * num_experts_ + expert;
+      refill_of_[flat_id] = -1;
+      if (batch.error.empty()) {
+        lru_.place_held(slot, flat_id, step);
+      } else {
+        // A failed read maps nothing; a miss reads its expert again.
+        lru_.release_held(slot);
+      }
+    }
+    refill.is_published = true;
+  }
+  if (is_all_published) {
+    refills_.clear();
+  }
+}
+
+void ExpertService::drop_refills() {
+  if (refills_.empty()) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> queue_lock(queue_mutex_);
+    for (const ReadTask& task : background_) {
+      task.batch->remaining.fetch_sub(1, std::memory_order_release);
+    }
+    background_.clear();
+  }
+  for (Refill& refill : refills_) {
+    wait_for(*refill.batch);
+    if (refill.is_published) {
+      continue;
+    }
+    // Its rows may be partial: the slots go back empty.
+    for (const auto& [expert, slot] : refill.loads) {
+      refill_of_[refill.batch->layer_id * num_experts_ + expert] = -1;
+      lru_.release_held(slot);
+    }
+  }
+  refills_.clear();
 }
 
 ExpertServiceStats ExpertService::stats() {

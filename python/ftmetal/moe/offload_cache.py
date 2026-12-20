@@ -88,6 +88,13 @@ PREFILL_READS_AHEAD = 48
 # work is left after the reads, so the next layer's routing lands sooner and drops more of its
 # reads. A longer one's MoE outlasts its reads anyway. Only when each pair runs changes.
 RESIDENT_FIRST_TOKENS = 3072
+# Decode refill (FTMETAL_DECODE_REFILL=<experts per layer>, off by default): as a decode
+# follows a prefill, each layer's experts most routed by the prompt's last
+# FTMETAL_DECODE_REFILL_TOKENS tokens, counts halving every quarter of them and the last token's
+# experts first, are read into slots in the background (ExpertService.refill), this many
+# ranks of every layer at a time, so the reply's first tokens find them. Only speed changes.
+DECODE_REFILL_TOKENS = 256
+DECODE_REFILL_GROUP = 4
 
 
 class ResidentFirst(NamedTuple):
@@ -289,6 +296,11 @@ class OffloadMoeCache:
         # Each layer's router, predicting its routing from an input (set_routers); none: the
         # read-ahead goes by routed rate alone.
         self.routers: dict[int, Callable[[mx.array], mx.array]] = {}
+        # Decode refill: experts per layer (0: off), the prompt tail it weighs, and each
+        # layer's routing int32 [tokens, top_k] of that tail so far.
+        self.refill_experts = int(read_env("DECODE_REFILL") or 0)
+        self.refill_tokens = int(read_env("DECODE_REFILL_TOKENS") or DECODE_REFILL_TOKENS)
+        self.refill_routing: dict[int, np.ndarray] = {}
 
     @property
     def nbytes(self) -> int:
@@ -316,6 +328,8 @@ class OffloadMoeCache:
             # back to recency.
             self.service.reset_scores()
         if batch.is_decode:
+            if self.refill_routing:
+                self.start_refill()
             self.begin_lookups("decode", batch.size)
         elif self.prefill_overlap and (
             batch.num_tokens >= self.prefill_overlap_min_tokens
@@ -465,6 +479,12 @@ class OffloadMoeCache:
         id by default."""
         step = layer_id if step is None else step
         ids = np.array(topk_ids)
+        if self.refill_experts:
+            tail = ids[: self.prefill_tokens][-self.refill_tokens :]
+            previous = self.refill_routing.get(layer_id)
+            if previous is not None and tail.shape[0] < self.refill_tokens:
+                tail = np.concatenate([previous, tail])[-self.refill_tokens :]
+            self.refill_routing[layer_id] = tail
         routed = np.unique(ids)
         self.service.route_prefill_layer(layer_id, routed.tolist(), step % 2)
         resident = routed[self.prefill_slot_maps.pop(step)[routed] >= 0]
@@ -512,7 +532,29 @@ class OffloadMoeCache:
     def fill_initial(self) -> None:
         """Fill every pool with its layers' most routed experts (the lowest-numbered without a
         hot-expert table)."""
+        self.refill_routing = {}
         self.service.fill_initial(initial_experts(self.slot_layout, self.expert_counts))
+
+    def start_refill(self) -> None:
+        """The first decode after an overlap prefill: plan each layer's refill from its prompt
+        tail's routing and start its reads (DECODE_REFILL_TOKENS)."""
+        routing, self.refill_routing = self.refill_routing, {}
+        half_life = max(1.0, self.refill_tokens / 4)
+        plan: list[list[int]] = [[] for _ in range(self.num_layers)]
+        for layer_id, ids in routing.items():
+            if ids.size == 0:
+                continue
+            age = np.arange(ids.shape[0] - 1, -1, -1)
+            weights = np.repeat(0.5 ** (age / half_life), ids.shape[1])
+            score = np.bincount(ids.ravel(), weights=weights, minlength=self.num_experts)
+            # The last prompt token's experts lead.
+            score[ids[-1]] += score.sum()
+            order = np.argsort(-score, kind="stable")[: self.refill_experts]
+            plan[layer_id] = order[score[order] > 0].tolist()
+        # The prefill's MoE may still read the slots the refill takes: its command buffers end
+        # first. The decode is not submitted yet, so no lookup runs meanwhile.
+        mx.synchronize()
+        self.service.refill(plan, DECODE_REFILL_GROUP)
 
     def ensure_experts(self, layer_id: int, expert_ids: list[int], step: int) -> list[int]:
         """The slot of each of the layer's distinct experts at step (from 1); the misses are
