@@ -5,6 +5,7 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include "bank_region.h"
 #include "command_graph.h"
 
 namespace nb = nanobind;
@@ -143,6 +144,37 @@ NB_MODULE(_C, m) {
       "arena"_a,
       "The uint8 arena a placed graph replays in.");
   m.def("poison_arena", &ftmetal::poison_arena, "graph"_a, "Fill the graph's arena with 0xFF.");
+  m.def(
+      "rebind_external",
+      &ftmetal::rebind_external,
+      "graph"_a,
+      "old_buffers"_a,
+      "arrays"_a,
+      "Bind each array's buffer where the graph binds its old external buffer; returns the count.");
+  m.def(
+      "buffer_address",
+      &ftmetal::buffer_address,
+      "array"_a,
+      "The address of an evaluated array's MTLBuffer.");
+  m.def(
+      "region_allocate",
+      &ftmetal::region_allocate,
+      "nbytes"_a,
+      "A page-aligned anonymous memory range, backed only once written.");
+  m.def(
+      "region_advise",
+      &ftmetal::region_advise,
+      "address"_a,
+      "nbytes"_a,
+      "is_reusable"_a,
+      "MADV_FREE_REUSABLE (the OS may take the pages) or MADV_FREE_REUSE.");
+  m.def(
+      "region_array",
+      &ftmetal::region_array,
+      "address"_a,
+      "nbytes"_a,
+      "width"_a,
+      "A uint8 [nbytes / width, width] array over the range, on a no-copy MLX buffer.");
 
   m.def("begin_count", &ftmetal::begin_count, "Count encoder calls on this thread.");
   m.def("end_count", &ftmetal::end_count, "Stop counting; returns the counts.");

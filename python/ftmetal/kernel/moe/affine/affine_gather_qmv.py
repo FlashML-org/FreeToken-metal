@@ -14,7 +14,7 @@ from pathlib import Path
 import mlx.core as mx
 
 from ftmetal.kernel._ext import metal_kernel_header, metal_source
-from ftmetal.kernel.custom import metal_kernel
+from ftmetal.kernel.custom import TemplateValue, metal_kernel
 from ftmetal.kernel.moe.affine.affine_gather_qmv_pair_codes import (
     GATHER_QMV_FAST_INPUT_STEP,
     GROUP_SIZES,
@@ -22,13 +22,24 @@ from ftmetal.kernel.moe.affine.affine_gather_qmv_pair_codes import (
     SIMD_WIDTH,
     SIMDGROUPS_PER_THREADGROUP,
 )
+from ftmetal.kernel.moe.affine.split_banks import check_ext, split_source
 
+SOURCE = metal_source(Path(__file__).with_name("affine_gather_qmv.metal"))
+HEADER = metal_kernel_header(Path(__file__).with_name("affine_slot_qmv.h"))
 KERNEL = metal_kernel(
     name="affine_gather_qmv",
     input_names=["x", "w", "scales", "biases", "indices"],
     output_names=["y"],
-    source=metal_source(Path(__file__).with_name("affine_gather_qmv.metal")),
-    header=metal_kernel_header(Path(__file__).with_name("affine_slot_qmv.h")),
+    source=SOURCE,
+    header=HEADER,
+)
+# Elastic split banks (split_banks.py).
+SPLIT_KERNEL = metal_kernel(
+    name="affine_gather_qmv_split",
+    input_names=["x", "w", "scales", "biases", "indices", "w_ext", "scales_ext", "biases_ext"],
+    output_names=["y"],
+    source=split_source(SOURCE, "const int slot = indices[pair];", ["w", "scales", "biases"], 3),
+    header=HEADER,
 )
 
 
@@ -41,9 +52,12 @@ def affine_gather_qmv(
     *,
     group_size: int,
     bits: int,
+    ext: tuple[mx.array, ...] | None = None,
+    split_slot: int = 0,
 ) -> mx.array:
     """mx.gather_qmm(x, w, scales, biases, rhs_indices=indices, transpose=True) bit for bit at
-    the pairs whose index is a slot; a negative index's rows are left unwritten.
+    the pairs whose index is a slot; a negative index's rows are left unwritten. ext: elastic
+    split banks' (w, scales, biases) of the slots from split_slot on.
 
     x [T, 1 or top_k, 1, K] in float32, float16 or bfloat16; indices int32 [T, top_k]; w [S, N,
     K * bits / 32] uint32; scales and biases [S, N, K / group_size] in x's dtype. Returns [T,
@@ -64,17 +78,25 @@ def affine_gather_qmv(
     is_fast = (
         output_size % QMV_TILE_ROWS == 0 and input_size % GATHER_QMV_FAST_INPUT_STEP[bits] == 0
     )
-    (y,) = KERNEL(
-        inputs=[x, w, scales, biases, indices],
-        template=[
-            ("T", x.dtype),
-            ("GROUP_SIZE", group_size),
-            ("BITS", bits),
-            ("K", input_size),
-            ("N", output_size),
-            ("PAIRS_PER_INPUT", top_k // x.shape[1]),
-            ("FAST", is_fast),
-        ],
+    inputs = [x, w, scales, biases, indices]
+    template: list[tuple[str, TemplateValue]] = [
+        ("T", x.dtype),
+        ("GROUP_SIZE", group_size),
+        ("BITS", bits),
+        ("K", input_size),
+        ("N", output_size),
+        ("PAIRS_PER_INPUT", top_k // x.shape[1]),
+        ("FAST", is_fast),
+    ]
+    kernel = KERNEL
+    if ext is not None:
+        check_ext(ext, (w, scales, biases), split_slot)
+        inputs += list(ext)
+        template.append(("SPLIT_SLOT", split_slot))
+        kernel = SPLIT_KERNEL
+    (y,) = kernel(
+        inputs=inputs,
+        template=template,
         grid=(
             SIMD_WIDTH,
             -(-output_size // QMV_TILE_ROWS) * SIMDGROUPS_PER_THREADGROUP,

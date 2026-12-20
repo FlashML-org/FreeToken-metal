@@ -19,7 +19,8 @@ from pathlib import Path
 import mlx.core as mx
 
 from ftmetal.kernel._ext import _C, metal_kernel_header, metal_source
-from ftmetal.kernel.custom import metal_kernel
+from ftmetal.kernel.custom import TemplateValue, metal_kernel
+from ftmetal.kernel.moe.affine.split_banks import check_ext, split_source
 
 SIMD_WIDTH = 32
 # MLX gather_qmv's threadgroup: two simdgroups of four output rows each (affine_slot_qmv.h).
@@ -35,12 +36,21 @@ PAIR_CODE_ROW_ALIGNMENT = 64
 
 SOURCE = metal_source(Path(__file__).with_name("affine_gather_qmv_pair_codes.metal"))
 
+HEADER = metal_kernel_header(Path(__file__).with_name("affine_slot_qmv.h"))
 KERNEL = metal_kernel(
     name="affine_gather_qmv_pair_codes",
     input_names=["x", "w", "codes", "pairs", "indices"],
     output_names=["y"],
     source=SOURCE,
-    header=metal_kernel_header(Path(__file__).with_name("affine_slot_qmv.h")),
+    header=HEADER,
+)
+# Elastic split banks (split_banks.py).
+SPLIT_KERNEL = metal_kernel(
+    name="affine_gather_qmv_pair_codes_split",
+    input_names=["x", "w", "codes", "pairs", "indices", "w_ext", "codes_ext"],
+    output_names=["y"],
+    source=split_source(SOURCE, "const int slot = int(indices[pair]);", ["w", "codes"], 2),
+    header=HEADER,
 )
 
 
@@ -62,6 +72,8 @@ def affine_gather_qmv_pair_codes(
     bits: int,
     code_bits: int,
     skip_pending: bool = False,
+    ext: tuple[mx.array, ...] | None = None,
+    split_slot: int = 0,
 ) -> mx.array:
     """mx.gather_qmm(x, w, scales, biases, rhs_indices=indices, transpose=True) bit for bit, the
     scales and biases [S, N, K / group_size] being pairs[code, 0] and pairs[code, 1].
@@ -69,7 +81,8 @@ def affine_gather_qmv_pair_codes(
     x [T, 1 or top_k, 1, K] in float32, float16 or bfloat16; indices [T, top_k] int32 or uint32
     slot ids; w [S, N, K * bits / 32] uint32; codes [S, pair_code_row_bytes(N * K / group_size,
     code_bits)] uint8; pairs [P, 2] in x's dtype. Returns [T, top_k, 1, N] in x's dtype; with
-    skip_pending (indices int32) the rows of negative indices are left unwritten.
+    skip_pending (indices int32) the rows of negative indices are left unwritten. ext: elastic
+    split banks' (w, codes) of the slots from split_slot on.
     """
     tokens, top_k = indices.shape
     num_slots, output_size, words = w.shape
@@ -89,20 +102,28 @@ def affine_gather_qmv_pair_codes(
     is_fast = (
         output_size % QMV_TILE_ROWS == 0 and input_size % GATHER_QMV_FAST_INPUT_STEP[bits] == 0
     )
-    (y,) = KERNEL(
-        inputs=[x, w, codes, pairs, indices],
-        template=[
-            ("T", x.dtype),
-            ("GROUP_SIZE", group_size),
-            ("BITS", bits),
-            ("CODE_BITS", code_bits),
-            ("K", input_size),
-            ("N", output_size),
-            ("CODE_ROW_BYTES", codes.shape[1]),
-            ("PAIRS_PER_INPUT", top_k // x.shape[1]),
-            ("FAST", is_fast),
-            ("SKIP_PENDING", skip_pending),
-        ],
+    inputs = [x, w, codes, pairs, indices]
+    template: list[tuple[str, TemplateValue]] = [
+        ("T", x.dtype),
+        ("GROUP_SIZE", group_size),
+        ("BITS", bits),
+        ("CODE_BITS", code_bits),
+        ("K", input_size),
+        ("N", output_size),
+        ("CODE_ROW_BYTES", codes.shape[1]),
+        ("PAIRS_PER_INPUT", top_k // x.shape[1]),
+        ("FAST", is_fast),
+        ("SKIP_PENDING", skip_pending),
+    ]
+    kernel = KERNEL
+    if ext is not None:
+        check_ext(ext, (w, codes), split_slot)
+        inputs += list(ext)
+        template.append(("SPLIT_SLOT", split_slot))
+        kernel = SPLIT_KERNEL
+    (y,) = kernel(
+        inputs=inputs,
+        template=template,
         grid=(
             SIMD_WIDTH,
             -(-output_size // QMV_TILE_ROWS) * SIMDGROUPS_PER_THREADGROUP,

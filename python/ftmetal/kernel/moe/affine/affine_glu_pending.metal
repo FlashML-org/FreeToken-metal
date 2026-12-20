@@ -8,7 +8,9 @@
 // slots, which nothing reads before the answer, are read after it. The {{...}} tokens are
 // substituted per configuration before compilation, and each #include is inlined (_ext.py).
 // Buffers: 0 x, 1 w, 2 scales or codes, 3 biases or pairs, 4 gate_up_resident, 5 slots, 6 issued, 7
-// slot_of, 8 mailbox, 9 act, 10 resolved slots, 11 params.
+// slot_of, 8 mailbox, 9 act, 10 resolved slots, 11 params; with SPLIT_SLOT above 0 (elastic split
+// banks), 12 to 14 the extension's w, scales or codes and biases or pairs, which hold the slots
+// from SPLIT_SLOT on.
 // Adapted from MLX v0.32.3 (Copyright © 2023-2024 Apple Inc., MIT License): the pending pairs'
 // gate_up rows are those of affine_gather_qmv_fast (2087-2147) and affine_gather_qmv (2149-2209)
 // in mlx/backend/metal/kernels/quantized.h, on affine_slot_qmv.h's impls, a simdgroup computing
@@ -36,6 +38,8 @@ constexpr constant metal::thread_scope thread_scope_system =
 #pragma METAL internals : enable
 
 using namespace metal;
+
+#define SPLIT_SLOT {{SPLIT_SLOT}}
 
 constant constexpr int ISSUED_SEQUENCE = int(IssuedWord::Sequence);
 constant constexpr int ISSUED_NUM_MISSES = int(IssuedWord::NumMisses);
@@ -78,6 +82,11 @@ template <typename T, int GROUP_SIZE, int BITS, int CODE_BITS, bool FAST, typena
     device T* act [[buffer(9)]],
     device int* resolved_slots [[buffer(10)]],
     constant const GluPendingParams& params [[buffer(11)]],
+#if SPLIT_SLOT > 0
+    const device uint32_t* w_ext [[buffer(12)]],
+    const device uint8_t* scales_or_codes_ext [[buffer(13)]],
+    const device T* biases_or_pairs_ext [[buffer(14)]],
+#endif
     uint3 threadgroup_id [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint simdgroup [[simdgroup_index_in_threadgroup]],
@@ -148,17 +157,30 @@ template <typename T, int GROUP_SIZE, int BITS, int CODE_BITS, bool FAST, typena
     rows[ROWS + r] = intermediate_size + act_row + r;
   }
   float result[2 * ROWS];
-  const device uint32_t* slot_w = w + size_t(slot) * output_size * (hidden_size * BITS / 32);
+#if SPLIT_SLOT > 0
+  const bool is_ext = slot >= SPLIT_SLOT;
+  const int bank_row = is_ext ? slot - SPLIT_SLOT : slot;
+  const device uint32_t* bank_w = is_ext ? w_ext : w;
+  const device uint8_t* bank_scales_or_codes = is_ext ? scales_or_codes_ext : scales_or_codes;
+  const device T* bank_biases = is_ext ? biases_or_pairs_ext : biases_or_pairs;
+#else
+  const int bank_row = slot;
+  const device uint32_t* bank_w = w;
+  const device uint8_t* bank_scales_or_codes = scales_or_codes;
+  const device T* bank_biases = biases_or_pairs;
+#endif
+  const device uint32_t* slot_w =
+      bank_w + size_t(bank_row) * output_size * (hidden_size * BITS / 32);
   const device T* pair_x = x + size_t(pair / params.top_k) * hidden_size;
   if constexpr (CODE_BITS == 0) {
-    const size_t slot_groups = size_t(slot) * output_size * (hidden_size / GROUP_SIZE);
+    const size_t slot_groups = size_t(bank_row) * output_size * (hidden_size / GROUP_SIZE);
     const AffineScales<T> scales{
-        (const device T*)scales_or_codes + slot_groups, biases_or_pairs + slot_groups};
+        (const device T*)bank_scales_or_codes + slot_groups, bank_biases + slot_groups};
     slot_qmv_rows<T, GROUP_SIZE, BITS, FAST>(
         slot_w, scales, pair_x, hidden_size, rows, result, lane);
   } else {
     const PairCodeScales<T, CODE_BITS, const device T*> scales{
-        (const device uint32_t*)(scales_or_codes + size_t(slot) * params.code_row_bytes),
+        (const device uint32_t*)(bank_scales_or_codes + size_t(bank_row) * params.code_row_bytes),
         biases_or_pairs};
     slot_qmv_rows<T, GROUP_SIZE, BITS, FAST>(
         slot_w, scales, pair_x, hidden_size, rows, result, lane);

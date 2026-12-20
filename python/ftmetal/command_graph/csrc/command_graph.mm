@@ -1374,6 +1374,48 @@ void bind_arena(Graph& graph, const mx::array& arena) {
   graph.arena = arena;
 }
 
+int64_t rebind_external(
+    Graph& graph,
+    const std::vector<uintptr_t>& old_buffers,
+    const std::vector<mx::array>& arrays) {
+  if (old_buffers.size() != arrays.size()) {
+    throw std::invalid_argument("rebind_external: one array per old buffer");
+  }
+  std::unordered_map<uintptr_t, MTL::Buffer*> new_buffer;
+  for (size_t i = 0; i < arrays.size(); ++i) {
+    if (!has_data(arrays[i])) {
+      throw std::invalid_argument("rebind_external: the arrays must be evaluated");
+    }
+    new_buffer[old_buffers[i]] =
+        static_cast<MTL::Buffer*>(const_cast<void*>(arrays[i].buffer().ptr()));
+  }
+  // One pass: a new buffer may reuse the address of another old one.
+  int64_t moved = 0;
+  for (auto& binding : graph.bindings) {
+    auto it = binding.role == BufferRole::External
+        ? new_buffer.find(reinterpret_cast<uintptr_t>(binding.buffer))
+        : new_buffer.end();
+    if (it == new_buffer.end()) {
+      continue;
+    }
+    if (binding.offset >= static_cast<int64_t>(it->second->length())) {
+      throw std::invalid_argument(
+          "rebind_external: a binding at byte " + std::to_string(binding.offset) +
+          " lies past its new buffer's " + std::to_string(it->second->length()));
+    }
+    binding.buffer = it->second;
+    ++moved;
+  }
+  return moved;
+}
+
+uintptr_t buffer_address(const mx::array& array) {
+  if (!has_data(array)) {
+    throw std::invalid_argument("buffer_address: the array must be evaluated");
+  }
+  return reinterpret_cast<uintptr_t>(array.buffer().ptr());
+}
+
 void poison_arena(const Graph& graph) {
   if (!graph.arena) {
     throw std::invalid_argument("poison_arena: the graph has no arena");

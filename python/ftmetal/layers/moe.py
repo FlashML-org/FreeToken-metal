@@ -151,12 +151,18 @@ class OffloadMoELayer(MoELayer):
         ):
             lookup = cache.issue_lookup(self.moe_layer_id, topk_ids)
             banks = {**cache.layer_banks(self.moe_layer_id), **resident}
-            outputs = apply_pending(
-                method, banks, hidden_states, topk_weights, lookup, shared_expert
-            )
+            args = (method, banks, hidden_states, topk_weights, lookup, shared_expert)
+            split = cache.split_banks()
+            # Without split banks the call keeps its six arguments, so wrappers of it still fit.
+            outputs = apply_pending(*args) if split is None else apply_pending(*args, split)
             cache.end_issued_lookup(outputs.mailbox)
             return outputs.out
         else:
+            if cache.split_slot and cache.mode == "decode":
+                raise RuntimeError(
+                    "FTMETAL_DECODE_SPLIT: only the split-lookup affine kernels read the "
+                    "extension banks; this layer's decode cannot"
+                )
             slots = cache.lookup_slots(self.moe_layer_id, topk_ids, hidden_states)
             banks = {**cache.layer_banks(self.moe_layer_id), **resident}
             routed = method.apply_slots(banks, hidden_states, topk_weights, topk_ids, slots)
