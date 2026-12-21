@@ -1,9 +1,18 @@
-"""A tiny checkpoint directory: byte-level tokenizer, chat template, generation config."""
+"""A tiny checkpoint directory: byte-level tokenizer, chat template, generation config.
+
+Also runs the tests' float32 GPU math in full float32: on NAX GPUs (M5 class) mlx computes
+float32 matmuls in TF32 unless MLX_ENABLE_TF32 is 0, about 1e-3 off where the float32
+tolerances expect 1e-5. Set before mlx is imported, since mlx reads it once; a value
+already in the environment is kept.
+"""
 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+
+os.environ.setdefault("MLX_ENABLE_TF32", "0")
 
 import pytest
 from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
